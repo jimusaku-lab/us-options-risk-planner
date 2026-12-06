@@ -14,7 +14,7 @@ function candidateFixture(ticker = "SAMPLE", offset = 0) {
 
 describe("R5 one-primary spread import", () => {
   it("replaces confirmation with save and then removes the save action", async () => {
-    const onCommit = vi.fn().mockResolvedValue({});
+    const onCommit = vi.fn().mockResolvedValue({ strategyId: "fixture-saved" });
     render(<SpreadStrategyCandidates candidates={[candidateFixture()]} ledger={emptyStrategyLedger()} simulations={[]} onCommit={onCommit} />);
     expect(screen.getByText("次にすること：SAMPLEの2脚を確認")).toBeInTheDocument();
     expect(screen.getByText("まだ未保存")).toBeInTheDocument();

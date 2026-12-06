@@ -4,6 +4,9 @@ import type { StockTransferEvent, TradeSimulation, WheelCycle, WheelEvent, Wheel
 import type { StockHoldingEvaluation } from "@/domain/stockHoldingEvaluation";
 import { StockHoldingEvaluationCard } from "@/components/results/StockHoldingEvaluationCard";
 import { formatJPY, formatUSD } from "@/lib/format";
+import { projectHoldings, stockObservationIdentity, type HoldingsCoverage } from "@/domain/holdingsProjection";
+import type { SaxoApiPositionSnapshot } from "@/features/saxo/saxoAccountSync";
+import { PendingAcquisitionCard } from "./PendingAcquisitionCard";
 
 const phaseLabels: Record<WheelPhase, string> = {
   n_cash: "N現金待機",
@@ -26,6 +29,8 @@ export function WheelPanel({
   stockTransfers = [],
   simulations = [],
   stockEvaluationsByCycleId = {},
+  observation,
+  onReviewAcquisition,
   focusRequest,
   onCreateFromSelected,
   onCreateTransferFromSelected,
@@ -37,7 +42,9 @@ export function WheelPanel({
   stockTransfers?: StockTransferEvent[];
   simulations?: TradeSimulation[];
   stockEvaluationsByCycleId?: Record<string, StockHoldingEvaluation>;
-  focusRequest?: { ticker?: string; requestId: number } | null;
+  observation?: { positions: SaxoApiPositionSnapshot[]; coverage: HoldingsCoverage; connected: boolean };
+  onReviewAcquisition?: (id: string) => void;
+  focusRequest?: { ticker?: string; stockIdentity?: string; requestId: number } | null;
   onCreateFromSelected?: () => void;
   onCreateTransferFromSelected?: () => void;
   onCreateCoveredCallFromCycle?: (cycle: WheelCycle) => void;
@@ -46,14 +53,19 @@ export function WheelPanel({
   const [isOpen, setIsOpen] = useState(false);
   const [highlightedTicker, setHighlightedTicker] = useState("");
   const sectionRef = useRef<HTMLElement | null>(null);
+  const observationRefs = useRef(new Map<string, HTMLElement>());
   const hasCycles = cycles.length > 0;
+  const holdings = projectHoldings(simulations, observation?.positions ?? [], observation?.coverage ?? "unknown", observation?.connected ?? false);
+  const observedValue = (value: number | undefined, unit?: string) => typeof value === "number" && Number.isFinite(value) ? `${value.toLocaleString("en-US")} ${unit || "通貨未確認"}` : "未確認";
   useEffect(() => {
     if (!focusRequest) return;
     setIsOpen(true);
     const ticker = focusRequest.ticker?.toUpperCase() ?? "";
     setHighlightedTicker(ticker);
     window.setTimeout(() => {
-      sectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+      const target = focusRequest.stockIdentity ? observationRefs.current.get(focusRequest.stockIdentity) : sectionRef.current;
+      target?.scrollIntoView({ behavior: focusRequest.stockIdentity ? "auto" : "smooth", block: focusRequest.stockIdentity ? "center" : "start" });
+      target?.focus({ preventScroll: true });
     }, 0);
     const timer = window.setTimeout(() => setHighlightedTicker(""), 5000);
     return () => window.clearTimeout(timer);
@@ -62,8 +74,16 @@ export function WheelPanel({
     <section id="wheel-management" ref={sectionRef} className="rounded-lg border border-slate-200 bg-white p-3 shadow-sm">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-base font-bold text-slate-950">ホイール管理 {cycles.length}件</h2>
-          {isOpen ? (
+          <h2 className="text-base font-bold text-slate-950">株式保有・ホイール管理</h2>
+          <p className="mt-1 text-xs text-slate-600">現在保有の観測: {holdings.coverage === "unknown" || (!holdings.observed.length && !holdings.emptyConfirmed) ? "未照合" : `${holdings.observed.length}件（取得時点）`} / 取得確認待ち: {holdings.pending.length}件 / ホイール履歴: {cycles.length}件</p>
+      {isOpen ? <div className="mt-4 grid gap-3">
+        <section aria-label="現在保有の照合" className="rounded border border-slate-200 p-3"><h3 className="font-bold">現在保有の照合</h3>
+          {focusRequest?.stockIdentity && !holdings.observed.some(p => stockObservationIdentity(p) === focusRequest.stockIdentity) ? <p role="status">対象の現在保有を確認できません。接続と取得情報を再確認してください。</p> : null}
+          {holdings.coverage === "unknown" ? <p>現在保有は未照合です。Saxoへ接続し、現在建玉を取得して確認してください。</p> : holdings.observed.length === 0 ? <p>{holdings.emptyConfirmed ? "取得範囲内に現物株はありません。" : "現在保有を一意に確認できません。口座と銘柄を確認してください。"}</p> : <div className="mt-2 grid gap-2 sm:grid-cols-2">{holdings.observed.map(position => { const id = stockObservationIdentity(position)!; return <div key={id} className={`rounded p-3 text-sm ${focusRequest?.stockIdentity === id ? "bg-teal-50 ring-2 ring-teal-500" : "bg-slate-50"}`}><strong tabIndex={-1} ref={node => { if (node) observationRefs.current.set(id, node); else observationRefs.current.delete(id); }}>{position.symbol} / {position.accountAssignment}口座</strong><p>取得時点のSaxo観測・出自未確認</p><p>株数: {observedValue(position.quantity, "株")}</p><p>取得単価（Saxo取得記録・出自未確認）: {observedValue(position.averageOpenPrice, position.currency)}</p><p>現在価格: {observedValue(position.currentPrice, position.currency)}</p><p>評価損益: {observedValue(position.unrealizedPnl, position.unrealizedPnlCurrency)}</p><p>取得日時: {position.fetchedAt}</p><p>取得経緯は保留できます。移管や過去取引への紐づけは確定していません。</p></div>; })}</div>}
+        </section>
+        {holdings.pending.map(simulation => <PendingAcquisitionCard key={simulation.id} simulation={simulation} onReview={onReviewAcquisition} />)}
+      </div> : null}
+      {isOpen ? (
             <p className="mt-1 text-sm leading-6 text-slate-600">
               P口座段階はN口座ホイールへの合流準備として表示し、P→N移管後またはN口座建玉開始後だけN口座ホイール管理として扱います。
             </p>
@@ -107,6 +127,7 @@ export function WheelPanel({
       ) : null}
       {isOpen && hasCycles ? (
         <div className="mt-4 grid gap-3">
+          <h3 className="text-sm font-bold text-slate-900">ホイール台帳と過去のホイール成績（現在保有の観測とは別）</h3>
           {cycles.map((cycle) => (
             <WheelCycleCard
               key={cycle.id}

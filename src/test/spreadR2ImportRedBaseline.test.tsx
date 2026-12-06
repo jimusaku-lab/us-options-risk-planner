@@ -61,6 +61,7 @@ beforeEach(() => {
     wheelCycles: [], wheelEvents: [], stockTransfers: [],
     wheelCyclesByWorkspace: { demo: [], live: [] }, wheelEventsByWorkspace: { demo: [], live: [] }, stockTransfersByWorkspace: { demo: [], live: [] },
   });
+  localStorage.setItem("us-options-simulations-v2", JSON.stringify({ demo: [], live: [], strategyLedgers: { demo: emptyStrategyLedger(), live: emptyStrategyLedger() } }));
   requests.length = 0;
   unexpectedRequests.length = 0;
   previewTargets = [];

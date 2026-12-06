@@ -10,6 +10,34 @@ import type { SaxoApiOrderSnapshot, SaxoHistoryDiscoveryItem, SaxoSyntheticForwa
 
 afterEach(cleanup);
 
+it("distinguishes before acquisition, partial acquisition and a completed empty fetch", () => {
+  const base = { mappedSnapshots: [], accountInputs: { P: { cashBalance: 0 } as never, N: { cashBalance: 0 } as never }, positionRows: [], simulations: [], stockTransfers: [], orders: [], historyEndpoints: [], historyReflectionStates: {} };
+  const before = createReflectionSummary({ ...base, fetchState: "not_fetched" });
+  const partial = createReflectionSummary({ ...base, fetchState: "partial" });
+  const complete = createReflectionSummary({ ...base, fetchState: "complete" });
+  expect(before.primaryAction?.kind).toBe("fetch");
+  expect(before.progress.location).toBe("まだ取得していません");
+  expect(partial.progress.remaining).toContain("未取得あり");
+  expect(complete.progress.next).toBe("今回の確認は完了しました");
+  expect([before, partial, complete].map(item => item.requiredActionCount)).toEqual([0, 0, 0]);
+});
+
+it("keeps a verified stock observation optional and focuses the exact identity", () => {
+  const position = { id: "stock", positionId: "position", kind: "stock", environment: "live", stockIdentityStatus: "verified", accountAssignment: "N", accountKey: "fixture-account", uic: 1001, symbol: "TEST", fetchedAt: "2026-12-01T00:00:00Z" };
+  const summary = createReflectionSummary({ mappedSnapshots: [], accountInputs: { P: { cashBalance: 0 } as never, N: { cashBalance: 0 } as never }, positionRows: [{ position, status: "app_missing" }] as never, simulations: [], stockTransfers: [], orders: [], historyEndpoints: [], historyReflectionStates: {}, holdingConnected: true });
+  expect(summary.requiredActionCount).toBe(0);
+  expect(summary.primaryAction).toMatchObject({ kind: "stock_observation", actionLabel: "TESTの現在保有を確認" });
+  expect(summary.progress.remaining).toContain("保留可");
+});
+it("keeps two account differences separate from one optional stock review", () => {
+  const position = { id: "stock", positionId: "stock", kind: "stock", environment: "live", stockIdentityStatus: "verified", accountAssignment: "N", accountKey: "fixture-account", uic: 1001, symbol: "TEST", fetchedAt: "2026-12-01T00:00:00Z" };
+  const mappedSnapshots = (["P", "N"] as const).map(accountCode => ({ accountCode, mapping: { accountKey: `fixture-${accountCode}`, confirmedByUser: true } as never, snapshot: { accountKey: `fixture-${accountCode}`, currency: accountCode === "P" ? "JPY" : "USD", values: { cashBalance: 50 }, missingFields: [], fetchedAt: "2026-12-01T00:00:00Z" } as never }));
+  const summary = createReflectionSummary({ mappedSnapshots, accountInputs: { P: { cashBalance: 0 } as never, N: { cashBalance: 0 } as never }, positionRows: [{ position, status: "app_missing" }] as never, simulations: [], stockTransfers: [], orders: [], historyEndpoints: [], historyReflectionStates: {}, holdingConnected: true });
+  expect(summary.requiredActionCount).toBe(2); expect(summary.stockOptionalCount).toBe(1);
+  expect(summary.primaryAction).toMatchObject({ kind: "stock_observation" });
+  expect(summary.progress.remaining).toContain("必要な確認 2件"); expect(summary.progress.remaining).toContain("保留可");
+});
+
 it("uses the same safe close callback from the API header and footer", () => {
   const onRequestClose = vi.fn();
   render(<><SaxoPanelCloseButton onRequestClose={onRequestClose} placement="header" /><SaxoPanelCloseButton onRequestClose={onRequestClose} placement="footer" /></>);
@@ -45,7 +73,7 @@ it("explains session-memory token handling without showing unsupported persisten
 
 const callPosition = {
   id: "call", accountKey: "account", accountAssignment: "N" as const, kind: "option" as const, side: "long" as const,
-  optionType: "call" as const, quantity: 1, strike: 210, expiry: "2026-12-18", missingFields: [], fetchedAt: "2026-07-17T00:00:00.000Z",
+  optionType: "call" as const, quantity: 1, strike: 210, expiry: "2026-12-18", contractSize: 100, missingFields: [], fetchedAt: "2026-07-17T00:00:00.000Z",
 };
 const putPosition = { ...callPosition, id: "put", side: "short" as const, optionType: "put" as const, quantity: -1 };
 const pair: SaxoSyntheticForwardPair = {
@@ -56,22 +84,26 @@ it("renders one composite CTA for a paired synthetic forward and no individual d
   const onCreateDraft = vi.fn();
   render(<table><tbody><SyntheticForwardPairRow pair={pair} drafted={false} onCreateDraft={onCreateDraft} /></tbody></table>);
 
-  expect(screen.getAllByRole("button", { name: "2脚をシンセティックとして下書き反映" })).toHaveLength(1);
+  expect(screen.getByRole("button", { name: "現在保有を未照合のまま記録" })).toBeDisabled();
   expect(screen.queryByRole("button", { name: "建玉入力へ下書き反映" })).not.toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "2脚をシンセティックとして下書き反映" }));
-  expect(onCreateDraft).toHaveBeenCalledWith(pair);
+  fireEvent.click(screen.getByRole("checkbox", { name: /開始約定は未照合/ }));
+  fireEvent.click(screen.getByRole("button", { name: "現在保有を未照合のまま記録" }));
+  expect(onCreateDraft).toHaveBeenCalledWith(pair, { mode: "position_only" });
 });
 
-it("uses the filled-state CTA and reopens an integrated 3-A without creating another draft", () => {
+it("requires explicit confirmation of direct fill and fee evidence before saving", () => {
   const onCreateDraft = vi.fn();
-  const { rerender } = render(<table><tbody><SyntheticForwardPairRow pair={pair} drafted={false} filled onCreateDraft={onCreateDraft} /></tbody></table>);
+  const evidence = { status: "filled", callHistories: [{ id: "a", accountCode: "N", accountKey: "account", tradeDate: "2026-07-01", price: 5, quantity: 1, currency: "USD", transactionCost: 2, transactionCostSource: "direct" }], putHistories: [{ id: "b", accountCode: "N", accountKey: "account", tradeDate: "2026-07-01", price: 4, quantity: 1, currency: "USD", transactionCost: 2, transactionCostSource: "direct" }], missing: [] } as never;
+  const { rerender } = render(<table><tbody><SyntheticForwardPairRow pair={pair} drafted={false} filled evidence={evidence} onCreateDraft={onCreateDraft} /></tbody></table>);
 
-  expect(screen.getByRole("button", { name: "約定済み二脚を統合して3-Aで確認" })).toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "約定済み二脚を統合して3-Aで確認" }));
-  expect(onCreateDraft).toHaveBeenCalledWith(pair);
+  const save = screen.getByRole("button", { name: "確認した二脚の開始実績を記録" });
+  expect(save).toBeDisabled();
+  fireEvent.click(screen.getByRole("checkbox", { name: /取得済みの両脚の約定と費用を確認/ }));
+  fireEvent.click(save);
+  expect(onCreateDraft).toHaveBeenCalledWith(pair, { mode: "fills" });
 
   rerender(<table><tbody><SyntheticForwardPairRow pair={pair} drafted filled integrated onCreateDraft={onCreateDraft} /></tbody></table>);
-  expect(screen.getByRole("button", { name: "親シンセティックの確定情報を確認" })).toBeEnabled();
+  expect(screen.getByRole("button", { name: "既存記録を開く" })).toBeEnabled();
 
   rerender(<table><tbody><SyntheticForwardPairRow pair={pair} drafted filled integrated saved onCreateDraft={onCreateDraft} onOpenDashboard={vi.fn()} /></tbody></table>);
   expect(screen.getByRole("button", { name: "建玉ダッシュボードで確認" })).toBeEnabled();
@@ -81,10 +113,31 @@ it("keeps a recovery CTA active when only the stale drafted marker remains", () 
   const onCreateDraft = vi.fn();
   render(<table><tbody><SyntheticForwardPairRow pair={pair} drafted recoveryRequired onCreateDraft={onCreateDraft} /></tbody></table>);
 
-  const button = screen.getByRole("button", { name: "シンセティック建玉を復旧して確認" });
+  const button = screen.getByRole("button", { name: "現在保有を未照合のまま記録" });
+  expect(button).toBeDisabled();
+  fireEvent.click(screen.getByRole("checkbox", { name: /開始約定は未照合/ }));
   expect(button).toBeEnabled();
   fireEvent.click(button);
-  expect(onCreateDraft).toHaveBeenCalledWith(pair);
+  expect(onCreateDraft).toHaveBeenCalledWith(pair, { mode: "position_only" });
+});
+
+it("does not offer confirmed fills when one leg has no direct fee", () => {
+  const onCreateDraft = vi.fn();
+  const evidence = { status: "filled", callHistories: [{ id: "a", accountCode: "N", accountKey: "account", tradeDate: "2026-07-01", price: 5, quantity: 1, currency: "USD", transactionCost: 2, transactionCostSource: "direct" }], putHistories: [{ id: "b", accountCode: "N", accountKey: "account", tradeDate: "2026-07-01", price: 4, quantity: 1, currency: "USD" }], missing: [] } as never;
+  render(<table><tbody><SyntheticForwardPairRow pair={pair} drafted={false} filled evidence={evidence} onCreateDraft={onCreateDraft} /></tbody></table>);
+  expect(screen.queryByRole("button", { name: "確認した二脚の開始実績を記録" })).not.toBeInTheDocument();
+  const save = screen.getByRole("button", { name: "現在保有を未照合のまま記録" });
+  expect(save).toBeDisabled();
+  fireEvent.click(screen.getByRole("checkbox", { name: /開始約定は未照合/ }));
+  fireEvent.click(save);
+  expect(onCreateDraft).toHaveBeenCalledWith(pair, { mode: "position_only" });
+});
+
+it("identifies a verified same-currency booked difference distinctly from a direct fee", () => {
+  const evidence = { status: "filled", callHistories: [{ id: "a", accountCode: "N", accountKey: "account", tradeDate: "2026-07-01", price: 5, quantity: 1, currency: "USD", transactionCost: 2, transactionCostSource: "direct" }], putHistories: [{ id: "b", accountCode: "N", accountKey: "account", tradeDate: "2026-07-01", price: 4, quantity: 1, currency: "USD", transactionCost: 2, transactionCostSource: "derived_same_currency_booked_difference" }], missing: [] } as never;
+  render(<table><tbody><SyntheticForwardPairRow pair={pair} drafted={false} filled evidence={evidence} onCreateDraft={vi.fn()} /></tbody></table>);
+  expect(screen.getByText(/Saxo明細.*同一通貨の記帳差額/)).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "確認した二脚の開始実績を記録" })).toBeDisabled();
 });
 
 it("keeps stale draft and broken links actionable while excluding formal linked holdings", () => {

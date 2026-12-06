@@ -24,6 +24,20 @@ function fixture(kind="long_call"):TradeSimulation {
 }
 const evaluate=(s:TradeSimulation)=>calculatePositionBasisEvaluation(s,undefined,"2026-09-26");
 describe("R15 unified reference and conservative evaluation",()=>{
+ it("retains a verified opening denominator when both quote and closing price are absent",()=>{
+  const s=fixture("long_call");
+  delete s.optionLegs[0].referenceQuote; delete s.optionLegs[0].closeCostUSD; delete s.optionLegs[0].closePlan;
+  const value=evaluate(s);
+  expect(value.reference.kind).toBe("missing"); expect(value.reference.denominator).toBe(1002);
+  s.optionEntryExecutions![0].commissionUSD=undefined;
+  expect(evaluate(s).reference.denominator).toBeUndefined();
+ });
+ it("computes a confirmed spread opening denominator without exit quotes",()=>{
+  const s=fixture("bull_call_spread"); s.optionLegs.forEach(l=>{delete l.referenceQuote; delete l.closeCostUSD; delete l.closePlan;});
+  expect(evaluate(s).reference.denominator).toBe(804);
+  s.optionEntryExecutions![0].commissionUSD=undefined;
+  expect(evaluate(s).reference.denominator).toBeUndefined();
+ });
  it("distinguishes absent, partially missing, quality pending and mismatched reference observations",()=>{
   const s=fixture("bull_call_spread"); const saved=s.optionLegs.map(l=>l.referenceQuote);
   s.optionLegs.forEach(l=>{delete l.referenceQuote;});

@@ -2,6 +2,7 @@ import type { OptionLeg, PayoffBreakeven, PayoffDisplayMode, PayoffPoint, Payoff
 import { calculateTotalFeesJPY } from "./calculations";
 
 const CONTRACT_SIZE = 100;
+const hasConfirmedOpeningPremiums = (simulation: TradeSimulation) => simulation.optionLegs.every(leg => typeof leg.premiumUSD === "number" && Number.isFinite(leg.premiumUSD));
 
 export function calculatePayoffAtExpiryJPY(simulation: TradeSimulation, stockPriceUSD: number): number {
   const fx = simulation.fxRateJPY;
@@ -40,6 +41,7 @@ export function calculateOptionLegPayoffAtExpiryJPY(leg: OptionLeg, stockPriceUS
 }
 
 export function calculatePayoffSeries(simulation: TradeSimulation, displayMode: PayoffDisplayMode = "theoretical"): PayoffPoint[] {
+  if (!hasConfirmedOpeningPremiums(simulation)) return [];
   const strikes = simulation.optionLegs.map((leg) => leg.strikeUSD);
   const summary = calculatePayoffSummary(simulation, displayMode);
   const breakevens = summary.breakevens.map((item) => item.priceUSD);
@@ -82,6 +84,7 @@ export function calculatePayoffSeries(simulation: TradeSimulation, displayMode: 
 }
 
 export function calculatePayoffSummary(simulation: TradeSimulation, displayMode: PayoffDisplayMode = "theoretical"): PayoffSummary {
+  if (!hasConfirmedOpeningPremiums(simulation)) return { breakevens: [], maxLossLabel: "未確認", maxLossTitle: "満期時の損益", maxLossNote: "建玉開始実績が未照合のため、満期損益・損益分岐点は計算していません。", maxProfitLabel: "未確認", hasLongOption: simulation.optionLegs.some(leg => leg.side === "buy"), formulas: [] };
   const totalQuantity = simulation.optionLegs.reduce((sum, leg) => sum + Math.max(0, leg.quantity), 0);
   const feePerContractJPY = totalQuantity > 0 ? calculateTotalFeesJPY(simulation) / totalQuantity : 0;
   const feePerContractUSD = feePerContractJPY / (simulation.fxRateJPY || 1);

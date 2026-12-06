@@ -14,6 +14,7 @@ import {
   findSaxoSyntheticForwardSimulationForPair,
   findSaxoBearPutSpreadPairs,
   resolveSaxoSyntheticForwardFillEvidence,
+  hasReviewedSyntheticAccountingEvidence,
   findOrderCandidatesForLeg,
   getSaxoExitOrderReviews,
   getSaxoHistoryCandidateKeys,
@@ -734,7 +735,7 @@ describe("Saxo read-only account sync", () => {
     expect(findSaxoSyntheticForwardSimulationForPair(pair, [visa, target])?.id).toBe("nvda-synthetic");
   });
 
-  it("requires the parent and both leg trades before treating a synthetic forward as filled", () => {
+  it("requires both leg trades, and does not infer an unrelated parent as evidence", () => {
     const base = {
       accountKey: "n-account-1234", accountAssignment: "N" as const, accountCode: "N" as const,
       symbol: "NVDA", underlyingSymbol: "NVDA", underlyingIdentity: "uic:12345:stock", assetType: "StockOption",
@@ -748,9 +749,24 @@ describe("Saxo read-only account sync", () => {
     const putTrade: SaxoHistoryDiscoveryItem = { id: "put-trade", kind: "trade", accountKey: "n-ac...1234", accountCode: "N", symbol: "NVDA", assetType: "StockOption", optionType: "put", strike: 210, expiry: "2026-12-18", quantity: 1, buySell: "sell", openClose: "open", price: 21.05, tradeDate: "2026-07-16", currency: "USD" };
 
     expect(resolveSaxoSyntheticForwardFillEvidence(pair, [parent, callTrade, putTrade])).toMatchObject({
-      status: "filled", parentHistory: { orderId: "5425367936", price: 5.2 }, callHistory: { price: 26.25 }, putHistory: { price: 21.05 }, missing: [],
+      status: "filled", parentHistory: undefined, callHistory: { price: 26.25 }, putHistory: { price: 21.05 }, missing: [],
     });
     expect(resolveSaxoSyntheticForwardFillEvidence(pair, [parent, callTrade])).toMatchObject({ status: "incomplete", missing: ["put"] });
+  });
+
+  it("requires explicit accounting provenance and rejects account, fee, currency and multiplier conflicts", () => {
+    const position = { accountKey: "test-account", accountAssignment: "N", accountCode: "N", symbol: "TEST", underlyingSymbol: "TEST", underlyingIdentity: "test-uic", assetType: "StockOption", kind: "option", expiry: "2027-12-18", strike: 100, contractSize: 100, currency: "USD", missingFields: [] as string[], fetchedAt: "2026-12-05T00:00:00Z" } as const;
+    const pair = findSaxoSyntheticForwardPairs([{ ...position, id: "test-call", quantity: 1, side: "long", optionType: "call" }, { ...position, id: "test-put", quantity: -1, side: "short", optionType: "put" }])[0];
+    const common = { kind: "trade", accountKey: "test-account", accountCode: "N", symbol: "TEST", assetType: "StockOption", strike: 100, expiry: "2027-12-18", quantity: 1, openClose: "open", tradeDate: "2026-11-01", currency: "USD", transactionCost: 2, transactionCostSource: "direct" } as const;
+    const call = { ...common, id: "a", optionType: "call", buySell: "buy", price: 8 } as const;
+    const put = { ...common, id: "b", optionType: "put", buySell: "sell", price: 6, transactionCostSource: "derived_same_currency_booked_difference" } as const;
+    const evidence = resolveSaxoSyntheticForwardFillEvidence(pair, [call, put]);
+    expect(hasReviewedSyntheticAccountingEvidence(pair, evidence)).toBe(true);
+    expect(hasReviewedSyntheticAccountingEvidence(pair, { ...evidence, putHistories: [{ ...put, transactionCost: undefined }] })).toBe(false);
+    expect(hasReviewedSyntheticAccountingEvidence(pair, { ...evidence, putHistories: [{ ...put, transactionCostConflict: true }] })).toBe(false);
+    expect(hasReviewedSyntheticAccountingEvidence(pair, { ...evidence, putHistories: [{ ...put, brokerAccountKey: "other" }] })).toBe(false);
+    expect(hasReviewedSyntheticAccountingEvidence(pair, { ...evidence, putHistories: [{ ...put, currency: "JPY" }] })).toBe(false);
+    expect(hasReviewedSyntheticAccountingEvidence({ ...pair, putPosition: { ...pair.putPosition, contractSize: undefined } }, evidence)).toBe(false);
   });
 
   it("links an executed Saxo covered call to the existing planned covered call even when strike and premium differ", () => {
@@ -1423,6 +1439,8 @@ describe("Saxo read-only account sync", () => {
     const item: SaxoHistoryDiscoveryItem = {
       id: "assignment-option",
       kind: "trade",
+      contractSize: 100,
+      contractSizeSource: "InstrumentDetails.ContractSize",
       accountKey: "p-key",
       accountCode: "P",
       symbol: "NVDA",
@@ -1467,6 +1485,8 @@ describe("Saxo read-only account sync", () => {
     const optionItem: SaxoHistoryDiscoveryItem = {
       id: "assignment-option",
       kind: "trade",
+      contractSize: 100,
+      contractSizeSource: "InstrumentDetails.ContractSize",
       accountKey: "p-key",
       accountCode: "P",
       symbol: "NVDA",

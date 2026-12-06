@@ -3,6 +3,7 @@ import { commitStrategyImport, emptyStrategyLedger, materializeStrategyEntries, 
 import { allocateMoney } from "./spreadCashflows";
 import { hydrateStrategyRecords, useOptionsStore } from "@/store/useOptionsStore";
 import { exportWorkspaceJson, parseWorkspaceJson } from "@/lib/export";
+import { sampleAmznSimulation } from "@/data/sampleAmzn";
 
 export function candidateFixture(): StrategyCandidate {
   const fills = ["buy", "sell"].map((side, index): StrategyFill => {
@@ -14,6 +15,21 @@ export function candidateFixture(): StrategyCandidate {
   return { id: "TEST-strategy", fills, contracts: 1, grouping: "user_confirmation", requestRevision: 1, coverage: ["positions", "orders", "trades"].map(source => ({ source, completedPages: 1, asOf: "2026-09-12T00:00:00Z", status: "complete" })) };
 }
 describe("R2 canonical references / atomic allocations", () => {
+  it("rejects a missing envelope when in-memory workspace differs from boot, without writing", async () => {
+    const prior = useOptionsStore.getState();
+    try {
+      localStorage.clear();
+      const modified = { ...sampleAmznSimulation, id: "fixture-modified", ticker: "TEST" };
+      useOptionsStore.setState({ activeWorkspace: "live", simulations: [modified], simulationsByWorkspace: { demo: [], live: [modified] }, strategyLedgersByWorkspace: { demo: emptyStrategyLedger(), live: emptyStrategyLedger() } });
+      const prepared = prepareStrategyImport(candidateFixture(), emptyStrategyLedger(), [modified]);
+      if ("reasons" in prepared) throw Error(prepared.reasons.join());
+      const result = await useOptionsStore.getState().commitSpreadImport(prepared, 1);
+      expect(result).toHaveProperty("reasons");
+      expect(result.reasons?.join()).toMatch(/保存済み建玉が更新されています/);
+      expect(localStorage.getItem("us-options-simulations-v2")).toBeNull();
+      expect(useOptionsStore.getState().simulations).toHaveLength(1);
+    } finally { useOptionsStore.setState(prior); localStorage.clear(); }
+  });
   it("T08 unknown specification permits reference grouping; Basket cannot be confirmed away", () => {
     const candidate = candidateFixture();
     candidate.fills.forEach(fill => { fill.contract.deliverable = ""; fill.contract.settlement = ""; });
@@ -26,6 +42,7 @@ describe("R2 canonical references / atomic allocations", () => {
     localStorage.clear();
     try {
       useOptionsStore.setState({ activeWorkspace: "live", simulations: [], simulationsByWorkspace: { demo: [], live: [] }, strategyLedgersByWorkspace: { demo: emptyStrategyLedger(), live: emptyStrategyLedger() } });
+      localStorage.setItem("us-options-simulations-v2", JSON.stringify({ demo: [], live: [], strategyLedgers: { demo: emptyStrategyLedger(), live: emptyStrategyLedger() } }));
       const candidate = candidateFixture(); candidate.contracts = 2;
       const prepared = prepareStrategyImport(candidate, emptyStrategyLedger(), []);
       if ("reasons" in prepared) throw Error("fixture");

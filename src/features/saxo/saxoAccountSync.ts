@@ -9,6 +9,7 @@ import type {
   TradeSimulation,
 } from "@/types/domain";
 import { getOptionLegCloseProgress } from "@/domain/optionCloseExecutions";
+import { isValidCalendarDate } from "@/domain/syntheticPositionDates";
 
 export type SaxoEnvironment = "sim" | "live";
 export type SaxoMappedCode = SaxoAccountCode | "ignore" | "unmapped";
@@ -148,6 +149,10 @@ export type SaxoApiPositionSnapshot = {
   accountCode?: SaxoAccountCode;
   environment?: SaxoEnvironment;
   symbol?: string;
+  stockIdentityStatus?: "verified" | "missing_identity" | "missing_symbol" | "conflict" | "unavailable";
+  stockIdentityFetchedAt?: string;
+  stockIdentityErrorStatus?: number;
+  symbolSourceField?: string;
   underlyingName?: string;
   underlyingSymbol?: string;
   underlyingIdentity?: string;
@@ -627,11 +632,17 @@ export function findSaxoSyntheticForwardSimulationForPair(
 }
 
 export type SaxoSyntheticForwardFillEvidence = {
-  status: "filled" | "incomplete";
+  status: "filled" | "position_only" | "incomplete" | "conflict";
   parentHistory?: SaxoHistoryDiscoveryItem;
   callHistory?: SaxoHistoryDiscoveryItem;
   putHistory?: SaxoHistoryDiscoveryItem;
-  missing: ("parent" | "call" | "put")[];
+  callHistories: SaxoHistoryDiscoveryItem[];
+  putHistories: SaxoHistoryDiscoveryItem[];
+  missing: ("call" | "put" | "history")[];
+  parentNetConflict?: boolean;
+  legEvidenceConflict?: boolean;
+  legNetFillPriceUSD?: number;
+  reason?: string;
 };
 
 export type SaxoBearPutSpreadPair = {
@@ -698,38 +709,74 @@ export function findSaxoBearPutSpreadPairs(positions: SaxoApiPositionSnapshot[])
   return { pairs, holds };
 }
 
-function isSaxoFilledTradeHistory(item: SaxoHistoryDiscoveryItem | undefined): item is SaxoHistoryDiscoveryItem {
-  if (!item || item.kind !== "trade" || item.price === undefined || !Number.isFinite(item.price)) return false;
+function isSaxoFilledTradeHistory(item: SaxoHistoryDiscoveryItem | undefined, direction: "buy" | "sell"): item is SaxoHistoryDiscoveryItem {
+  if (!item || item.kind !== "trade" || item.openClose !== "open" || item.buySell !== direction || item.price === undefined || !Number.isFinite(item.price) || item.quantity === undefined || !Number.isFinite(item.quantity) || Math.abs(item.quantity) <= 0 || !item.tradeDate) return false;
   const status = (item.sourceStatus ?? "").toLowerCase();
   return !/(cancel|reject|unfilled|working|pending)/.test(status);
 }
 
-/**
- * A current position alone is not enough to mark a synthetic forward as filled.
- * Require the composite parent trade and one matching entry trade for each leg.
- */
+function resolveSyntheticOpeningFills(position: SaxoApiPositionSnapshot, historyItems: SaxoHistoryDiscoveryItem[], direction: "buy" | "sell"): { fills: SaxoHistoryDiscoveryItem[]; state: "none" | "complete" | "incomplete" | "conflict" } {
+  const trades = findEntryHistoryMatches(position, historyItems).map(match => match.item).filter(item => item.kind === "trade" && item.openClose !== "close");
+  const fills = trades.filter(item => isSaxoFilledTradeHistory(item, direction));
+  if (!fills.length) return { fills: [], state: trades.length ? "incomplete" : "none" };
+  const families: Array<{ keys: Set<string>; items: SaxoHistoryDiscoveryItem[] }> = [];
+  for (const item of fills) {
+    const keys = new Set([item.brokerHistoryId, item.tradeId, item.id, ...(item.relatedCandidateKeys ?? [])].filter((value): value is string => Boolean(value)));
+    const matches = families.filter(family => [...keys].some(key => family.keys.has(key)));
+    if (matches.length > 1) return { fills: [], state: "conflict" };
+    if (matches.length) {
+      const family = matches[0], merged = resolveEntryHistoryEvidence([...family.items, item].map(candidate => ({ item: candidate, score: 10, reasons: [] })));
+      if (merged.sourceConflict || !merged.item) return { fills: [], state: "conflict" };
+      family.items.push(item); for (const key of keys) family.keys.add(key);
+    } else families.push({ keys, items: [item] });
+  }
+  const unique = families.map(family => resolveEntryHistoryEvidence(family.items.map(item => ({ item, score: 10, reasons: [] })))).map(result => result.item).filter((item): item is SaxoHistoryDiscoveryItem => Boolean(item));
+  const expected = Math.abs(position.quantity ?? Number.NaN);
+  if (unique.length !== families.length || !Number.isInteger(expected) || expected <= 0) return { fills: [], state: "conflict" };
+  return { fills: unique, state: unique.reduce((sum, item) => sum + Math.abs(item.quantity!), 0) === expected ? "complete" : "incomplete" };
+}
+
+/** Parent orders are optional corroboration, never a substitute for leg fills. */
 export function resolveSaxoSyntheticForwardFillEvidence(
   pair: SaxoSyntheticForwardPair,
   historyItems: SaxoHistoryDiscoveryItem[],
 ): SaxoSyntheticForwardFillEvidence {
-  const parentHistory = findSaxoSyntheticForwardParentHistory(pair, historyItems);
-  const callHistory = findEntryHistoryMatches(pair.callPosition, historyItems)
-    .map((match) => match.item)
-    .find(isSaxoFilledTradeHistory);
-  const putHistory = findEntryHistoryMatches(pair.putPosition, historyItems)
-    .map((match) => match.item)
-    .find(isSaxoFilledTradeHistory);
+  const call = resolveSyntheticOpeningFills(pair.callPosition, historyItems, "buy"), put = resolveSyntheticOpeningFills(pair.putPosition, historyItems, "sell");
+  const legs = [...call.fills, ...put.fills];
+  const parentCandidates = historyItems.filter(item => item.kind === "trade" && item.openClose === "open" && (item.assetType ?? "").toLowerCase().includes("syntheticunderlying") && (item.brokerAccountKey === pair.accountKey || item.accountKey === pair.accountKey || item.accountKey === maskSaxoIdentifier(pair.accountKey)) && (!item.accountCode || item.accountCode === pair.accountCode) && resolveSaxoHistoryUnderlyingSymbol(item)?.toUpperCase() === pair.ticker.toUpperCase() && Boolean(item.orderId) && legs.length > 0 && legs.every(leg => leg.orderId === item.orderId));
+  const parentHistory = parentCandidates.length === 1 ? parentCandidates[0] : undefined;
   const missing: SaxoSyntheticForwardFillEvidence["missing"] = [];
-  if (!isSaxoFilledTradeHistory(parentHistory)) missing.push("parent");
-  if (!callHistory) missing.push("call");
-  if (!putHistory) missing.push("put");
+  if (call.state !== "complete") missing.push("call");
+  if (put.state !== "complete") missing.push("put");
+  const callQty = call.fills.reduce((sum, item) => sum + Math.abs(item.quantity!), 0), putQty = put.fills.reduce((sum, item) => sum + Math.abs(item.quantity!), 0);
+  const callNet = callQty ? call.fills.reduce((sum, item) => sum + item.price! * Math.abs(item.quantity!), 0) / callQty : undefined;
+  const putNet = putQty ? put.fills.reduce((sum, item) => sum + item.price! * Math.abs(item.quantity!), 0) / putQty : undefined;
+  const legNetFillPriceUSD = callNet !== undefined && putNet !== undefined && callQty === putQty ? callNet - putNet : undefined;
+  const parentNetConflict = parentHistory?.price !== undefined && legNetFillPriceUSD !== undefined && Math.abs(parentHistory.price - legNetFillPriceUSD) > 0.01;
+  const legEvidenceConflict = call.state === "conflict" || put.state === "conflict" || parentCandidates.length > 1;
   return {
-    status: missing.length === 0 ? "filled" : "incomplete",
+    status: legEvidenceConflict || parentNetConflict ? "conflict" : call.state === "complete" && put.state === "complete" ? "filled" : call.state === "none" && put.state === "none" ? "position_only" : "incomplete",
     parentHistory,
-    callHistory,
-    putHistory,
+    callHistory: call.fills.length === 1 ? call.fills[0] : undefined,
+    putHistory: put.fills.length === 1 ? put.fills[0] : undefined,
+    callHistories: call.fills,
+    putHistories: put.fills,
     missing,
+    parentNetConflict, legEvidenceConflict, legNetFillPriceUSD,
+    reason: legEvidenceConflict ? "同一開始約定の識別子で内容が競合しています。" : parentNetConflict ? "親ネット価格と脚別約定の集計が一致しません。" : undefined,
   };
+}
+
+/** Only reviewed, uniquely matched leg fills with explicit accounting evidence can become opening records. */
+export function hasReviewedSyntheticAccountingEvidence(pair: SaxoSyntheticForwardPair, evidence: SaxoSyntheticForwardFillEvidence): boolean {
+  const fills = [...evidence.callHistories, ...evidence.putHistories], multiplier = pair.callPosition.contractSize;
+  return evidence.status === "filled" && evidence.callHistories.length > 0 && evidence.putHistories.length > 0 && multiplier !== undefined && Number.isInteger(multiplier) && multiplier > 0 && multiplier === pair.putPosition.contractSize && fills.every(item =>
+    isValidCalendarDate(item.tradeDate) && item.tradeDate! < pair.expiry && item.accountCode === pair.accountCode &&
+    !["ambiguous", "conflict", "environment_mismatch"].includes(item.brokerAccountIdentityStatus ?? "") &&
+    (item.brokerAccountKey ? item.brokerAccountKey === pair.accountKey : item.accountKey === pair.accountKey || item.accountKey === maskSaxoIdentifier(pair.accountKey)) &&
+    item.price !== undefined && Number.isFinite(item.price) && item.price >= 0 && item.quantity !== undefined && Number.isInteger(Math.abs(item.quantity)) && Math.abs(item.quantity) > 0 &&
+    item.transactionCost !== undefined && Number.isFinite(item.transactionCost) && (item.transactionCostSource === "direct" || item.transactionCostSource === "derived_same_currency_booked_difference") && !item.transactionCostConflict &&
+    !item.currencyConflict && item.currency === "USD" && (pair.accountCode !== "P" || (item.bookedAmountAccountCurrency !== undefined && Number.isFinite(item.bookedAmountAccountCurrency) && item.premiumAmount !== undefined && Number.isFinite(item.premiumAmount))));
 }
 
 export type SaxoPositionReconciliationRow = {
@@ -815,6 +862,14 @@ export type SaxoHistoryDiscoveryItem = {
   instrumentCode?: string;
   uic?: number;
   quantity?: number;
+  contractSize?: number;
+  contractSizeSource?: "InstrumentDetails.ContractSize";
+  executionTime?: string;
+  openingTradeDate?: string;
+  openingPrice?: number;
+  closingTradeDate?: string;
+  openingPositionId?: string;
+  closingPositionId?: string;
   buySell?: "buy" | "sell" | "unknown";
   openClose?: "open" | "close" | "unknown";
   price?: number;
@@ -1925,21 +1980,36 @@ export function findSaxoAssignmentStockAcquisitionItem(
   historyItems: SaxoHistoryDiscoveryItem[],
 ): SaxoHistoryDiscoveryItem | undefined {
   const optionSymbol = resolveSaxoHistoryUnderlyingSymbol(optionItem);
-  const expectedShares = Math.abs(optionItem.quantity ?? 1) * 100;
+  const validDate = (value?: string) => {
+    if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+    const time = Date.parse(`${value}T00:00:00Z`);
+    return Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === value;
+  };
+  if (!isSaxoHistoryPutAssignmentOptionCandidate(optionItem) || !optionSymbol || !optionItem.accountCode || !validDate(optionItem.tradeDate) ||
+      typeof optionItem.quantity !== "number" || !Number.isFinite(optionItem.quantity) || !optionItem.quantity ||
+      typeof optionItem.contractSize !== "number" || !Number.isInteger(optionItem.contractSize) || optionItem.contractSize <= 0 ||
+      optionItem.contractSizeSource !== "InstrumentDetails.ContractSize") return undefined;
+  const expectedShares = Math.abs(optionItem.quantity) * optionItem.contractSize;
   const expectedPrice = resolveSaxoHistoryStrike(optionItem);
   const optionDate = optionItem.tradeDate ? Date.parse(normalizeDate(optionItem.tradeDate)) : Number.NaN;
-  const scored = historyItems
+  if (expectedPrice === undefined || !Number.isFinite(expectedPrice)) return undefined;
+  const matches = historyItems
     .filter((candidate) => candidate.id !== optionItem.id)
     .filter((candidate) => {
       const assetType = (candidate.assetType ?? "").toLowerCase();
       if (!assetType.includes("stock") || assetType.includes("option")) return false;
       if (candidate.buySell !== "buy") return false;
-      if (optionItem.accountCode && candidate.accountCode && optionItem.accountCode !== candidate.accountCode) return false;
+      if (candidate.currency?.toUpperCase() !== "USD" || candidate.currencyConflict) return false;
+      const badIdentity = (status: SaxoHistoryDiscoveryItem["brokerAccountIdentityStatus"]) => status !== undefined && status !== "direct" && status !== "resolved";
+      if (badIdentity(optionItem.brokerAccountIdentityStatus) || badIdentity(candidate.brokerAccountIdentityStatus)) return false;
+      if (optionItem.brokerAccountKey && candidate.brokerAccountKey && optionItem.brokerAccountKey !== candidate.brokerAccountKey) return false;
+      if (!candidate.accountCode || optionItem.accountCode !== candidate.accountCode) return false;
       if (optionItem.accountKey && candidate.accountKey && optionItem.accountKey !== candidate.accountKey) return false;
       const stockSymbol = resolveSaxoHistoryUnderlyingSymbol(candidate);
-      if (optionSymbol && stockSymbol && optionSymbol !== stockSymbol) return false;
-      if (candidate.quantity !== undefined && Math.abs(Math.abs(candidate.quantity) - expectedShares) > 0.0001) return false;
-      if (expectedPrice !== undefined && candidate.price !== undefined && Math.abs(candidate.price - expectedPrice) > 0.001) return false;
+      if (!stockSymbol || optionSymbol !== stockSymbol) return false;
+      if (candidate.quantity === undefined || !Number.isFinite(candidate.quantity) || Math.abs(Math.abs(candidate.quantity) - expectedShares) > 0.0001) return false;
+      if (candidate.price === undefined || !Number.isFinite(candidate.price) || Math.abs(candidate.price - expectedPrice) > 0.001) return false;
+      if (!validDate(candidate.tradeDate)) return false;
       if (Number.isFinite(optionDate) && candidate.tradeDate) {
         const stockDate = Date.parse(normalizeDate(candidate.tradeDate));
         if (Number.isFinite(stockDate)) {
@@ -1948,18 +2018,8 @@ export function findSaxoAssignmentStockAcquisitionItem(
         }
       }
       return true;
-    })
-    .map((candidate) => {
-      let score = 0;
-      if (optionSymbol && resolveSaxoHistoryUnderlyingSymbol(candidate) === optionSymbol) score += 4;
-      if (candidate.quantity !== undefined && Math.abs(Math.abs(candidate.quantity) - expectedShares) < 0.0001) score += 3;
-      if (expectedPrice !== undefined && candidate.price !== undefined && Math.abs(candidate.price - expectedPrice) < 0.001) score += 3;
-      if (optionItem.accountKey && candidate.accountKey && optionItem.accountKey === candidate.accountKey) score += 2;
-      if (optionItem.tradeDate && candidate.tradeDate && normalizeDate(optionItem.tradeDate) === normalizeDate(candidate.tradeDate)) score += 1;
-      return { candidate, score };
-    })
-    .sort((a, b) => b.score - a.score);
-  return scored[0]?.candidate;
+    });
+  return matches.length === 1 ? matches[0] : undefined;
 }
 
 export function isSaxoHistoryMatchingOptionLeg(

@@ -13,6 +13,8 @@ import { calculateHistoryPerformance } from "@/domain/historyPerformance";
 import { generateRiskWarnings } from "@/domain/riskRules";
 import { getStatusLabel, getStrategyLabel } from "@/domain/strategyLabels";
 import { getPrimaryWorkflowTask, getWorkflowTasks } from "@/domain/workflowTasks";
+import { isPendingSaxoStockAcquisition } from "@/domain/saxoAssignmentState";
+import { PendingAcquisitionCard } from "@/components/wheel/PendingAcquisitionCard";
 import { getClosedSyntheticLegHistoryItems, getOptionCloseCompletion, getOptionLegCloseProgress, type ClosedSyntheticLegHistoryItem } from "@/domain/optionCloseExecutions";
 import { formatJPY, formatPct, formatUSD } from "@/lib/format";
 import type { FxQuote } from "@/lib/marketData";
@@ -349,8 +351,10 @@ export function Dashboard({
   }, [isBulkDialogOpen, onBulkOptionPriceDialogClose]);
   const showHistory = historyOpen;
   const hasReusablePricePreview = bulkOptionPricePreviewWorkspace === workspace && !bulkOptionPriceAdoption && ((bulkOptionPricePreview?.length ?? 0) > 0 || (bulkStockPricePreview?.length ?? 0) > 0);
-  const currentSimulations = simulations.filter((simulation) => simulation.status === "planned" || simulation.status === "entry_confirmation" || simulation.status === "open");
-  const currentSimulationContexts = new Map(currentSimulations.map((simulation) => {
+  const pendingAcquisitions = simulations.filter(isPendingSaxoStockAcquisition);
+  const currentSimulations = simulations.filter((simulation) => !isPendingSaxoStockAcquisition(simulation) && (simulation.status === "planned" || simulation.status === "entry_confirmation" || simulation.status === "open"));
+  const calculableCurrentSimulations = currentSimulations.filter(simulation => simulation.saxoSyntheticImport?.accountingStatus !== "unmatched");
+  const currentSimulationContexts = new Map(calculableCurrentSimulations.map((simulation) => {
     const simulationWithAccountBase = {
       ...simulation,
       availableCashJPY: simulation.accountEnvironment === "PROD_N_USD_SETTLEMENT"
@@ -364,7 +368,7 @@ export function Dashboard({
       basisEvaluation: simulation.optionLegs.length ? calculatePositionBasisEvaluation(resolved.simulation, currentEstimateFxQuote) : undefined,
     }] as const;
   }));
-  const referenceProfitTotals = aggregateDashboardReferenceProfit(currentSimulations.map((simulation) => {
+  const referenceProfitTotals = aggregateDashboardReferenceProfit(calculableCurrentSimulations.map((simulation) => {
     const context = currentSimulationContexts.get(simulation.id);
     return {
       eligible: simulation.status === "open" && simulation.optionLegs.length > 0 && !needsOptionEntryConfirmation(simulation),
@@ -372,7 +376,7 @@ export function Dashboard({
       reference: context?.basisEvaluation?.reference ?? { kind: "missing" as const, currency: simulation.accountCurrency },
     };
   }));
-  const historySimulations = simulations.filter((simulation) => endedStatuses.has(simulation.status));
+  const historySimulations = simulations.filter((simulation) => endedStatuses.has(simulation.status) && !isPendingSaxoStockAcquisition(simulation));
   const closedLegHistoryItems = !journalFocusSimulationId ? getClosedSyntheticLegHistoryItems(simulations) : [];
   const exitOrderReviews = getSaxoExitOrderReviews(simulations, saxoOrders);
   const pendingExitOrderReviews = exitOrderReviews.filter((review) => review.status === "pending");
@@ -384,7 +388,8 @@ export function Dashboard({
     : undefined;
   const isPositionFocusMode = Boolean(positionFocusSimulationId && focusedSimulation);
   const isJournalFocusMode = Boolean(!isPositionFocusMode && focusedSimulation);
-  const visibleSimulations = focusedSimulation ? [focusedSimulation] : [...currentSimulations, ...(showHistory ? historySimulations : [])];
+  const visibleSimulations = focusedSimulation ? (isPendingSaxoStockAcquisition(focusedSimulation) ? [] : [focusedSimulation]) : [...currentSimulations, ...(showHistory ? historySimulations : [])];
+  const visiblePendingAcquisitions = focusedSimulation ? pendingAcquisitions.filter(s => s.id === focusedSimulation.id) : pendingAcquisitions;
   const hiddenByJournalFocusCount = focusedSimulation ? Math.max(0, simulations.length - 1) : 0;
 
   return (
@@ -411,7 +416,7 @@ export function Dashboard({
             </>
           ) : (
             <>
-              <span className="font-semibold text-slate-900">現在管理中 {currentSimulations.length}件</span>
+              <span className="font-semibold text-slate-900">現在管理中 {currentSimulations.length + pendingAcquisitions.length}件</span>
               <span className="text-slate-500">注文前・約定確認待ち・建玉中を優先表示</span>
             </>
           )}
@@ -465,7 +470,8 @@ export function Dashboard({
           このワークスペースにはまだ建玉がありません。上部の「新規建玉」から、Saxo画面を見ながら建玉を登録できます。
         </div>
       ) : null}
-      {simulations.length > 0 && currentSimulations.length === 0 ? (
+      {visiblePendingAcquisitions.length ? <div className="mt-4 grid gap-2 sm:grid-cols-2" aria-label="株式取得の確認待ち">{visiblePendingAcquisitions.map(simulation => <PendingAcquisitionCard key={simulation.id} simulation={simulation} onReview={id => { const task = getWorkflowTasks(simulation)[0]; if (task) onWorkflowTaskAction?.(id, task); }} />)}</div> : null}
+      {simulations.length > 0 && currentSimulations.length + pendingAcquisitions.length === 0 ? (
         <div className="mt-4 rounded-md border border-slate-200 bg-slate-50 p-4 text-sm leading-6 text-slate-600">
           現在の注文前・約定確認待ち・建玉中の建玉はありません。過去の結果は「履歴を表示」から確認できます。
         </div>
@@ -498,6 +504,7 @@ export function Dashboard({
           </thead>
           <tbody>
             {visibleSimulations.map((simulation, index) => {
+              if (simulation.saxoSyntheticImport?.accountingStatus === "unmatched") return <tr key={simulation.id} className="border-b border-slate-200 bg-slate-50"><td colSpan={12} className="px-3 py-3 text-sm"><div className="font-bold">{simulation.ticker} / Synthetic Forward</div><div className="mt-1 text-xs">現在保有を保存済み・開始実績未照合。開始日、約定価格、費用、損益、年率は未確認のため計算対象外です。</div><div className="mt-1 text-xs">保有確認時点: {simulation.saxoSyntheticImport.positionAsOf}</div></td></tr>;
               const simulationWithAccountBase = {
                 ...simulation,
 availableCashJPY:

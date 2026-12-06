@@ -27,6 +27,7 @@ export function getExpiryBreakevenMoves(
 
 export function calculateAccountExpiryPayoff(simulation: TradeSimulation) {
   if (simulation.status !== "open") return missing("確定した建玉のみ表示します。");
+  if (simulation.saxoSyntheticImport && simulation.saxoSyntheticImport.accountingStatus !== "matched") return missing("開始約定の照合が済んでいません。");
   const imported = (simulation as TradeSimulation & { saxoSyntheticImport?: { accountingStatus?: string } }).saxoSyntheticImport;
   if (imported && imported.accountingStatus !== "matched") {
     return missing("開始約定の照合が済んでいません。");

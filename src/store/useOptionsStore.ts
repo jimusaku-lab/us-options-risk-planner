@@ -1,5 +1,6 @@
 import { create } from "zustand";
-import { commitStrategyImport as commitStrategyLedgerImport, emptyStrategyLedger, materializeStrategyEntries, mergeStrategyViewUpdates, projectStrategyWorkspace, strategyContractState, type PreparedStrategyImport, type StrategyLedger } from "@/domain/strategyLedger";
+import { commitStrategyImport as commitStrategyLedgerImport, emptyStrategyLedger, materializeStrategyEntries, mergeStrategyViewUpdates, projectStrategyWorkspace, strategyContractState, strategyViewKey, type PreparedStrategyImport, type StrategyLedger } from "@/domain/strategyLedger";
+import { getSaxoHistoryStableKey } from "@/features/saxo/saxoAccountSync";
 import { classifyVerticalSpreadLegs, getVerticalSpreadDefinition } from "@/domain/verticalSpread";
 import type {
   AccountCashAdjustment,
@@ -7,6 +8,7 @@ import type {
   AccountEnvironment,
   BrokerAccount,
   Currency,
+  OptionCloseExecution,
   SaxoAccountCode,
   StockTransferEvent,
   TradeSimulation,
@@ -108,6 +110,9 @@ type OptionsStore = {
   updateAccountState: (accountCode: SaxoAccountCode, accountInputs: Partial<AccountState>) => void;
   applyAccountCashAdjustment: (adjustment: AccountCashAdjustment) => void;
   upsertSimulation: (simulation: TradeSimulation) => void;
+  commitSaxoAcquisition: (workspace: WorkspaceMode, expected: TradeSimulation, next: TradeSimulation) => { ok: boolean; reason?: string };
+  commitSaxoSyntheticPosition: (workspace: WorkspaceMode, next: TradeSimulation) => { ok: boolean; reason?: string };
+  commitSaxoSyntheticReview: (workspace: WorkspaceMode, expected: TradeSimulation, next: TradeSimulation) => { ok: boolean; reason?: string };
   /** One persistence transaction for read-only current-price previews. */
   applySimulationBatch: (simulations: TradeSimulation[]) => void;
   replaceWorkspaceData: (data: WorkspaceImportData) => void;
@@ -140,6 +145,21 @@ function saveJson<T>(key: string, value: T): void {
 }
 
 let runtimeStrategyLedgers: Record<WorkspaceMode, StrategyLedger> = loadJson<{ strategyLedgers?: Record<WorkspaceMode, StrategyLedger> }>(SIMULATIONS_KEY, {}).strategyLedgers ?? { demo: emptyStrategyLedger(), live: emptyStrategyLedger() };
+const bootStrategyLedgers: Record<WorkspaceMode, StrategyLedger> = JSON.parse(JSON.stringify(runtimeStrategyLedgers));
+
+function stableWorkspaceJson(value: unknown): string {
+  const normalize = (input: unknown): unknown => {
+    if (typeof input === "number" && !Number.isFinite(input)) return null;
+    if (Array.isArray(input)) return input.map(normalize);
+    if (input && typeof input === "object") return Object.fromEntries(Object.keys(input as Record<string, unknown>).filter(key => (input as Record<string, unknown>)[key] !== undefined).sort().map(key => [key, normalize((input as Record<string, unknown>)[key])]));
+    return input;
+  };
+  return JSON.stringify(normalize(value));
+}
+function canonicalWorkspaceSimulations(simulations: TradeSimulation[], workspace: WorkspaceMode, ledger: StrategyLedger): TradeSimulation[] {
+  const migrated = workspace === "live" ? simulations.map(simulation => migrateStoredLiveSimulation(simulation)) : simulations;
+  return hydrateStrategyRecords(migrated, ledger).map(simulation => normalizeSimulation(simulation, workspace));
+}
 export function packStrategyEnvelope(simulations: Record<WorkspaceMode, TradeSimulation[]>, ledgers: Record<WorkspaceMode, StrategyLedger>) {
   const strip = (items: TradeSimulation[]) => items.map(simulation => simulation.strategyGroupId ? { ...simulation, optionEntryExecutions: [] } : simulation);
   return { demo: strip(simulations.demo), live: strip(simulations.live), strategyLedgers: ledgers };
@@ -1044,13 +1064,26 @@ export const useOptionsStore = create<OptionsStore>((set, get) => ({
     return {};
   },
   commitSpreadImport: async (prepared, requestRevision) => {
+    const requestedWorkspace = get().activeWorkspace;
     const transaction = () => {
-      const state = get(), workspace = state.activeWorkspace;
+      const state = get();
+      if (state.activeWorkspace !== requestedWorkspace) return { reasons: ["保存中にワークスペースが切り替わりました。元の画面へ戻って再確認してください"] };
+      const workspace = requestedWorkspace;
       const ledger = state.strategyLedgersByWorkspace[workspace];
-      const persistedEnvelope = loadJson<Partial<Record<WorkspaceMode, TradeSimulation[]>> & { strategyLedgers?: Record<WorkspaceMode, StrategyLedger> }>(SIMULATIONS_KEY, {});
-      const persisted = persistedEnvelope.strategyLedgers?.[workspace];
-      if (persisted && persisted.revision !== ledger.revision) return { reasons: ["別画面で保存が更新されました。再読込して組み合わせを再確認してください"] };
-      if (persistedEnvelope[workspace] && JSON.stringify(persistedEnvelope[workspace]) !== JSON.stringify(packStrategyEnvelope(state.simulationsByWorkspace, state.strategyLedgersByWorkspace)[workspace])) return { reasons: ["保存済み建玉が更新されています。再読込して組み合わせを再確認してください"] };
+      let storedText: string | null;
+      try { storedText = window.localStorage.getItem(SIMULATIONS_KEY); } catch { return { reasons: ["保存済みデータを読み取れません。元データは変更していません。"] }; }
+      let persistedEnvelope: (Partial<Record<WorkspaceMode, TradeSimulation[]>> & { strategyLedgers?: Record<WorkspaceMode, StrategyLedger> }) | undefined;
+      if (storedText) { try { persistedEnvelope = JSON.parse(storedText); } catch { return { reasons: ["保存済みデータを読み取れません。元データは変更していません。"] }; } }
+      for (const mode of ["demo", "live"] as WorkspaceMode[]) {
+        const currentLedger = state.strategyLedgersByWorkspace[mode];
+        const storedWorkspace = persistedEnvelope?.[mode];
+        const storedLedger = persistedEnvelope ? persistedEnvelope.strategyLedgers?.[mode] ?? emptyStrategyLedger() : bootStrategyLedgers[mode];
+        if (persistedEnvelope && !Array.isArray(storedWorkspace)) return { reasons: ["保存済み建玉が更新されています。再読込して組み合わせを再確認してください"] };
+        if (stableWorkspaceJson(storedLedger) !== stableWorkspaceJson(currentLedger)) return { reasons: ["別画面で保存が更新されました。再読込して組み合わせを再確認してください"] };
+        const saved = canonicalWorkspaceSimulations(storedWorkspace ?? initialSimulationsByWorkspace[mode], mode, storedLedger);
+        const current = canonicalWorkspaceSimulations(state.simulationsByWorkspace[mode], mode, currentLedger);
+        if (stableWorkspaceJson(saved) !== stableWorkspaceJson(current)) return { reasons: ["保存済み建玉が更新されています。再読込して組み合わせを再確認してください"] };
+      }
       const committed = commitStrategyLedgerImport(prepared, ledger, state.simulationsByWorkspace[workspace], requestRevision);
       if ("reasons" in committed) return committed;
       if (!committed.changed) return { strategyId: committed.strategyId };
@@ -1059,10 +1092,19 @@ export const useOptionsStore = create<OptionsStore>((set, get) => ({
       const inferredStrategyType = prepared.candidate.strategyType ?? classifyVerticalSpreadLegs(projected.legs);
       const definition = getVerticalSpreadDefinition(inferredStrategyType);
       if (!definition) return { reasons: ["垂直スプレッドの2脚契約を確認できません"] };
+      if (prepared.candidate.historicalClose && (workspace !== "live" || prepared.candidate.fills.some(fill => fill.identity.environment !== "live"))) return { reasons: ["実口座の履歴はREALワークスペースで確認してください"] };
+      const historicalCloses: OptionCloseExecution[] = (prepared.candidate.historicalClose ?? []).map((close, index) => ({
+        id: `saxo-closed-${strategyViewKey(close.tradeId!)}`, legId: projected.legs[index].id,
+        closeKind: "buyback", confirmed: true, confirmationStatus: "confirmed", closeDate: close.tradeDate!, closeTime: close.executionTime,
+        contracts: Math.abs(close.quantity!), closePriceUSD: close.price, commissionUSD: close.transactionCost,
+        commissionSource: close.transactionCostSource === "direct" ? "saxo_actual" : undefined,
+        settlementCurrency: "USD", source: "saxo_history", sourceCandidateId: getSaxoHistoryStableKey(close), sourceTradeId: close.tradeId, positionId: close.closingPositionId, targetPositionId: committed.strategyId,
+        memo: close.transactionCostSource === "derived_same_currency_booked_difference" ? "Saxo同一通貨の記帳差額から取引費用を導出。" : "Saxo取引履歴の決済費用。",
+      }));
       const parent: TradeSimulation = { ...createBlankSimulation(workspace, state.settings), id: committed.strategyId, strategyGroupId: committed.strategyId,
         strategyContractVerification: { state: strategyContractState(prepared.candidate) },
-        name: `${contract.ticker} ${definition.label} Spread`, ticker: contract.ticker, strategyType: inferredStrategyType!, status: "open", accountCode: "N", accountCurrency: "USD", accountEnvironment: "PROD_N_USD_SETTLEMENT",
-        entryDate: projected.entries[0].tradeDate, expiryDate: contract.expiry, optionLegs: projected.legs, optionEntryExecutions: projected.entries, optionCloseExecutions: [], stockPosition: null,
+        name: `${contract.ticker} ${definition.label} Spread`, ticker: contract.ticker, strategyType: inferredStrategyType!, status: historicalCloses.length ? "closed" : "open", accountCode: "N", accountCurrency: "USD", accountEnvironment: "PROD_N_USD_SETTLEMENT",
+        entryDate: projected.entries[0].tradeDate, expiryDate: contract.expiry, optionLegs: projected.legs, optionEntryExecutions: projected.entries, optionCloseExecutions: historicalCloses, stockPosition: null,
         currentPriceUSD: Number.NaN, fxRateJPY: Number.NaN, brokerMarginJPY: Number.NaN };
       const simulations = [parent, ...state.simulationsByWorkspace[workspace]];
       const simulationsByWorkspace = { ...state.simulationsByWorkspace, [workspace]: simulations };
@@ -1158,6 +1200,48 @@ export const useOptionsStore = create<OptionsStore>((set, get) => ({
       saveJson(ACCOUNT_KEY, accountInputsByWorkspace);
       return { accountInputsByWorkspace, accountInputs: next };
     }),
+  commitSaxoSyntheticPosition: (workspace, next) => {
+    const state = get();
+    if (state.activeWorkspace !== workspace || state.simulationsByWorkspace[workspace].some(item => item.id === next.id)) return { ok: false, reason: "対象またはワークスペースが変わりました。再確認してください。" };
+    let stored: string | null;
+    try { stored = window.localStorage.getItem(SIMULATIONS_KEY); } catch { return { ok: false, reason: "保存済みデータを確認できません。" }; }
+    let envelope: (Partial<Record<WorkspaceMode, TradeSimulation[]>> & { strategyLedgers?: Record<WorkspaceMode, StrategyLedger> }) | undefined;
+    if (stored) { try { envelope = JSON.parse(stored); } catch { return { ok: false, reason: "保存済みデータを読み取れません。" }; } }
+    for (const mode of ["demo", "live"] as WorkspaceMode[]) {
+      const ledger = state.strategyLedgersByWorkspace[mode];
+      const savedLedger = envelope ? envelope.strategyLedgers?.[mode] ?? emptyStrategyLedger() : bootStrategyLedgers[mode];
+      const saved = envelope?.[mode];
+      if (envelope && !Array.isArray(saved)) return { ok: false, reason: "保存済みデータが変わりました。再確認してください。" };
+      if (stableWorkspaceJson(savedLedger) !== stableWorkspaceJson(ledger) || stableWorkspaceJson(canonicalWorkspaceSimulations(saved ?? initialSimulationsByWorkspace[mode], mode, savedLedger)) !== stableWorkspaceJson(canonicalWorkspaceSimulations(state.simulationsByWorkspace[mode], mode, ledger))) return { ok: false, reason: "保存済みデータが別の画面で更新されました。再確認してください。" };
+    }
+    const normalized = normalizeSimulation(next, workspace);
+    const simulationsByWorkspace = { ...state.simulationsByWorkspace, [workspace]: [normalized, ...state.simulationsByWorkspace[workspace]] };
+    try { window.localStorage.setItem(SIMULATIONS_KEY, JSON.stringify(packStrategyEnvelope(simulationsByWorkspace, state.strategyLedgersByWorkspace))); }
+    catch { return { ok: false, reason: "保存できませんでした。元の建玉は変更していません。" }; }
+    set({ simulationsByWorkspace, simulations: projectStrategyWorkspace(simulationsByWorkspace[workspace], state.strategyLedgersByWorkspace[workspace]), selectedSimulationId: next.id, selectedSimulationIds: { ...state.selectedSimulationIds, [workspace]: next.id } });
+    return { ok: true };
+  },
+  commitSaxoSyntheticReview: (workspace, expected, next) => get().commitSaxoAcquisition(workspace, expected, normalizeSimulation(next, workspace)),
+  commitSaxoAcquisition: (workspace, expected, next) => {
+    const state = get();
+    const displayed = state.simulations.find(item => item.id === expected.id);
+    if (state.activeWorkspace !== workspace || !displayed || JSON.stringify(displayed) !== JSON.stringify(expected) || next.id !== expected.id) return { ok: false, reason: "対象が更新されました。もう一度確認してください。" };
+    const current = state.simulationsByWorkspace[workspace];
+    if (!current.some(item => item.id === expected.id)) return { ok: false, reason: "対象が見つかりません。" };
+    try {
+      const persisted = window.localStorage.getItem(SIMULATIONS_KEY);
+      const envelope = JSON.stringify(packStrategyEnvelope(state.simulationsByWorkspace, state.strategyLedgersByWorkspace));
+      if (!persisted || JSON.stringify(JSON.parse(persisted)) !== envelope) return { ok: false, reason: "保存データが別の画面で更新されたか、現在の表示と一致しません。再確認してください。" };
+    } catch { return { ok: false, reason: "保存データを確認できません。確認待ちのままです。" }; }
+    const sourceSafe = mergeStrategyViewUpdates(current, [next], state.strategyLedgersByWorkspace[workspace]).find(item => item.id === next.id);
+    if (!sourceSafe) return { ok: false, reason: "対象を安全に保存できません。" };
+    const simulations = current.map(item => item.id === next.id ? sourceSafe : item);
+    const simulationsByWorkspace = { ...state.simulationsByWorkspace, [workspace]: simulations };
+    try { window.localStorage.setItem(SIMULATIONS_KEY, JSON.stringify(packStrategyEnvelope(simulationsByWorkspace, state.strategyLedgersByWorkspace))); }
+    catch { return { ok: false, reason: "保存に失敗しました。確認待ちのままです。" }; }
+    set({ simulationsByWorkspace, simulations: projectStrategyWorkspace(simulations, state.strategyLedgersByWorkspace[workspace]) });
+    return { ok: true };
+  },
   upsertSimulation: (simulation) =>
     set((state) => {
       const current = state.simulationsByWorkspace[state.activeWorkspace];

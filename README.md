@@ -14,6 +14,8 @@
 
 公開版からSaxo read-only helperを使う場合は、[Windows向けhelperガイド](docs/saxo-api-windows-local-helper-guide-2026-07-08.md)を参照してください。LIVE AppKeyは本人がアプリの接続セットアップ欄へ入力し、Saxo Account ID / password、2FA、AppKey/Secret、token、口座識別子、未マスクrawはチャットや外部AIへ共有しないでください。候補価格は明示確認・反映まで保存されません。
 
+現物銘柄の照合改善を使うには、公開ページだけでなく、ご自身のPC上のhelperソースも更新する必要があります。既存のAppKeyや秘密情報は共有せず、各自の環境に保持してください。古いhelperで未取得の情報は確認済みとして扱いません。
+
 ## データ保存方針
 
 入力データは利用者本人のブラウザ内 `localStorage` に保存されます。

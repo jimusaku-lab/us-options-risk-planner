@@ -11,6 +11,7 @@ import { getExitDeadlineInfo, getExitOrderLossAmount, getExitOrderPlanForLeg, ge
 import { hasUnconfirmedOptionEntryExecutions } from "./optionEntryExecutions";
 import { getOptionLegCloseProgress, hasConfirmedBuybackCloseExecution, hasConfirmedExpiredCloseExecution, hasUnconfirmedCloseExecutionDraft } from "./optionCloseExecutions";
 import { isVerticalSpreadType } from "./verticalSpread";
+import { resolveSyntheticPositionDates } from "./syntheticPositionDates";
 
 function hasAvoidPut(simulation: TradeSimulation): boolean {
   return isAvoidAssignmentPut(simulation);
@@ -72,7 +73,7 @@ function getAvoidPutExitRuleMissingFields(simulation: TradeSimulation, leg: Opti
 
 export function generateRiskWarnings(
   simulation: TradeSimulation,
-  options: { stockTransferRecorded?: boolean; coveredCallCoverage?: CoveredCallCoverageResolution } = {},
+  options: { stockTransferRecorded?: boolean; coveredCallCoverage?: CoveredCallCoverageResolution; today?: string } = {},
 ): RiskWarning[] {
   const warnings: RiskWarning[] = [];
   // Vertical short calls are protected by their paired long calls, not stock.
@@ -199,7 +200,14 @@ export function generateRiskWarnings(
     });
   }
 
-  if (simulation.dte <= 0) {
+  if (simulation.strategyType === "synthetic_forward") {
+    const dates = resolveSyntheticPositionDates(simulation, options.today);
+    if (dates.status === "invalid_expiry" || dates.status === "expiry_conflict" || dates.status === "entry_after_expiry" || dates.status === "expiry_reached") {
+      warnings.push({ id: dates.status === "expiry_reached" ? "expiry-reached" : "invalid-dte", severity: "danger", title: dates.status === "expiry_reached" ? "満期日が到来しています" : "満期日・開始日を確認してください", message: "親建玉と各脚の確認済み日付を確認するまで期間計算は行いません。", blocking: true });
+    } else if (dates.status !== "ready") {
+      warnings.push({ id: "entry-period-unconfirmed", severity: "warning", title: "建玉開始日未確認", message: "親開始日または全脚の確認済み約定日を確認するまで期間・年率は未計算です。", blocking: false });
+    }
+  } else if (simulation.dte <= 0) {
     warnings.push({
       id: "invalid-dte",
       severity: "danger",

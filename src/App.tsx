@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { hasVerifiedSaxoTransferEvidence } from "@/domain/saxoStockTransferEvidence";
+import { isValidCalendarDate } from "@/domain/syntheticPositionDates";
 import { BarChart3, ChevronUp, Database, Download, FileJson, HelpCircle, JapaneseYen, ListChecks, Plus, TrendingUp, Upload } from "lucide-react";
 import { calculatePendingAccountCashEffects, createAccountCashAdjustment } from "@/domain/accountCashEffects";
 import type { PendingAccountCashEffect } from "@/domain/accountCashEffects";
@@ -21,7 +23,8 @@ import {
   getNOptionStandardCommissionUSD,
 } from "@/domain/optionEntryExecutions";
 import { getStockSettlementHistoryKeys, normalizeStockSettlement } from "@/domain/stockSettlementState";
-import { getWorkflowTargetAnchorId } from "@/domain/workflowTasks";
+import { getWorkflowTargetAnchorId, getWorkflowTasks } from "@/domain/workflowTasks";
+import { isPendingSaxoStockAcquisition } from "@/domain/saxoAssignmentState";
 import { calculatePayoffSeries } from "@/domain/payoff";
 import { generateChecklist, generateRiskWarnings } from "@/domain/riskRules";
 import { calculateScenarioResults } from "@/domain/scenarios";
@@ -53,6 +56,7 @@ import {
   findSaxoSyntheticForwardSimulationForPair,
   findSaxoAssignmentStockAcquisitionItem,
   resolveSaxoSyntheticForwardFillEvidence,
+  hasReviewedSyntheticAccountingEvidence,
   getSaxoHistoryCandidateKeys,
   getSaxoHistoryCandidateTarget,
   getSaxoHistoryCandidateTargetForSimulations,
@@ -107,6 +111,7 @@ import { DEFAULT_BROKER_COMMISSION_USD, DEFAULT_NISA_EXPECTED_ANNUAL_RETURN_PCT,
 import type { CandidateSymbol } from "@/types/candidates";
 import type { ChecklistItem, OptionCloseExecution, OptionEntryExecution, OptionLeg, PayoffPoint, RiskWarning, StockTransferEvent, TradeSimulation, WorkflowTask } from "@/types/domain";
 import type { YearlyPerformanceIssue } from "@/domain/yearlyPerformance";
+import { findSyntheticOpeningConflicts } from "@/features/saxo/syntheticDuplicateGuard";
 
 function parseTickerFromSaxoSymbol(value: string | undefined): string {
   const text = value?.trim() ?? "";
@@ -279,6 +284,7 @@ export default function App() {
   const [closeDecisionSectionOpen, setCloseDecisionSectionOpen] = useState(false);
   const [saxoOrderCandidates, setSaxoOrderCandidates] = useState<SaxoApiOrderSnapshot[]>([]);
   const [saxoPositionCandidates, setSaxoPositionCandidates] = useState<SaxoApiPositionSnapshot[]>([]);
+  const [holdingObservation, setHoldingObservation] = useState<{ positions: SaxoApiPositionSnapshot[]; coverage: "complete" | "partial" | "unknown"; connected: boolean }>({ positions: [], coverage: "unknown", connected: false });
   const [saxoHistoryCandidates, setSaxoHistoryCandidates] = useState<SaxoHistoryDiscoveryItem[]>([]);
   const [saxoHasPendingReflection, setSaxoHasPendingReflection] = useState(true);
   // OAuth returns to the application with a one-shot UI marker.  The marker is
@@ -288,7 +294,8 @@ export default function App() {
     typeof window !== "undefined" && resolveInitialSaxoPanelOpen(window.location.search),
   );
   const [isSaxoDetailOpen, setIsSaxoDetailOpen] = useState(() => oauthReturnPending);
-  const [wheelFocusRequest, setWheelFocusRequest] = useState<{ ticker?: string; requestId: number } | null>(null);
+  const [keepSaxoHistoryView, setKeepSaxoHistoryView] = useState(false);
+  const [wheelFocusRequest, setWheelFocusRequest] = useState<{ ticker?: string; stockIdentity?: string; requestId: number } | null>(null);
   const [sameDayUsdJpyQuote, setSameDayUsdJpyQuote] = useState<FxQuote | null>(null);
   const [saxoHistoryFetchState, setSaxoHistoryFetchState] = useState<OpeningHistoryFetchState>("not_fetched");
   const [bulkOptionPricePreview, setBulkOptionPricePreview] = useState<CurrentOptionPricePreviewRow[] | null>(null);
@@ -515,6 +522,7 @@ export default function App() {
     selected &&
       selected.accountEnvironment === "PROD_P_JPY_SETTLEMENT" &&
       selected.status === "assigned" &&
+      !isPendingSaxoStockAcquisition(selected) &&
       !selectedStockTransferRecorded &&
       !selectedWheelAlreadyAdvanced,
   );
@@ -807,6 +815,13 @@ export default function App() {
     setJournalFocusSimulationId(null);
     setWheelFocusRequest({ ticker: ticker ? normalizeTicker(ticker) : undefined, requestId: Date.now() + Math.random() });
   };
+  const openStockObservation = (identity: string) => {
+    setActiveView("positions");
+    setIsEditorOpen(false);
+    setJournalFocusSimulationId(null);
+    setPositionFocusSimulationId(null);
+    setWheelFocusRequest({ stockIdentity: identity, requestId: Date.now() + Math.random() });
+  };
   const createCoveredCallFromWheelCycle = (cycleId: string) => {
     const simulationId = createCoveredCallDraftFromWheelCycle(cycleId);
     if (!simulationId) {
@@ -1035,140 +1050,58 @@ export default function App() {
     );
   };
 
-  const createSyntheticForwardFromSaxoPositions = (pair: SaxoSyntheticForwardPair, historyItems: SaxoHistoryDiscoveryItem[] = saxoHistoryCandidates, openEditor = true, forceEntryConfirmation = false) => {
+  const createSyntheticForwardFromSaxoPositions = (pair: SaxoSyntheticForwardPair, historyItems: SaxoHistoryDiscoveryItem[] = saxoHistoryCandidates, openEditor = true, forceEntryConfirmation = false, reviewedMode?: "position_only" | "fills") => {
     const fillEvidence = resolveSaxoSyntheticForwardFillEvidence(pair, historyItems);
-    const isFilled = fillEvidence.status === "filled";
-    const isEntryConfirmation = isFilled || forceEntryConfirmation;
-    const parentHistory = fillEvidence.parentHistory;
-    const entryDate = parentHistory?.tradeDate ?? "";
-    const parentOrderId = parentHistory?.orderId ?? parentHistory?.id;
-    const parentNetFill = parentHistory?.price;
-    const parentCommission = parentHistory?.transactionCost === undefined ? undefined : Math.abs(parentHistory.transactionCost);
-    const createEntryExecution = (legId: string, history: typeof fillEvidence.callHistory, position: SaxoApiPositionSnapshot, fallbackQuantity: number): OptionEntryExecution => {
-      const contracts = history?.quantity === undefined ? fallbackQuantity : Math.max(1, Math.abs(history.quantity));
-      const hasSaxoActualCommission = pair.accountCode === "N" && history?.transactionCost !== undefined;
-      return {
-        id: `saxo-synthetic-entry-${legId}-${history?.id ?? position.id}`,
-        legId,
-        tradeDate: history?.tradeDate ?? entryDate,
-        contracts,
-        fillPriceUSD: history?.price ?? position.premiumOpenPrice ?? position.currentOptionPrice ?? 0,
-        settlementCurrency: pair.accountCode === "N" ? "USD" as const : "JPY" as const,
-        brokerBookedAmountJPY: pair.accountCode === "P" ? history?.bookedAmount ?? history?.profitLossBase : undefined,
-        brokerPremiumJPY: pair.accountCode === "P" ? history?.premiumAmount : undefined,
-        brokerTransactionCostJPY: undefined,
-        brokerTotalTransactionCostJPY: pair.accountCode === "P" ? history?.transactionCost : undefined,
-        brokerFeeJPY: pair.accountCode === "P" ? history?.feeAmount : undefined,
-        brokerExchangeFeeJPY: pair.accountCode === "P" ? history?.exchangeFee : undefined,
-        brokerExchangeRateJPY: pair.accountCode === "P" ? history?.exchangeRate : undefined,
-        brokerTaxIncludedFeeJPY: pair.accountCode === "P" ? history?.taxIncludedFee : undefined,
-        commissionUSD: pair.accountCode === "N"
-          ? hasSaxoActualCommission
-            ? Math.abs(history!.transactionCost!)
-            : getNOptionStandardCommissionUSD(contracts, standardNOptionCommissionUSD)
-          : undefined,
-        commissionSource: pair.accountCode === "N" ? (hasSaxoActualCommission ? (history?.transactionCostSource === "derived_same_currency_booked_difference" ? "saxo_derived_same_currency_booked_difference" : "saxo_actual") : "saxo_ticket_confirmed_standard") : undefined,
-        referenceFxRateJPY: pair.accountCode === "N" ? undefined : history?.exchangeRate ?? selected?.referenceFxRateJPY ?? selected?.fxRateJPY,
-        inputMode: pair.accountCode === "N" ? "USD_EXECUTION_CALC" as const : "P_JPY_BROKER_STATEMENT" as const,
-        source: "saxo_api_estimate" as const,
-        saxoSourceType: history ? "history" as const : "current_position" as const,
-        historyCompletionStatus: history ? "matched" as const : "unmatched" as const,
-        historyCandidateIds: history ? [history.id] : [],
-        confirmed: false,
-        memo: "入力元: Saxo SyntheticUnderlying親注文 + Saxo取引履歴。親注文のネット約定価格を一次根拠として、3-Aで二脚の約定実績を確認してください。",
-      };
-    };
-    const existing = findSaxoSyntheticForwardSimulationForPair(pair, useOptionsStore.getState().simulations, parentOrderId);
-    if (existing) {
-      if (shouldRecoverSaxoSyntheticForwardEntryConfirmation(existing, isEntryConfirmation)) {
-        const callLeg = existing.optionLegs.find((leg) => leg.type === "call" && leg.side === "buy");
-        const putLeg = existing.optionLegs.find((leg) => leg.type === "put" && leg.side === "sell");
-        const existingEntryLegIds = new Set((existing.optionEntryExecutions ?? []).map((execution) => execution.legId));
-        const upgraded: TradeSimulation = {
-          ...existing,
-          status: "entry_confirmation",
-          name: existing.name.replace("API取込下書き", "Saxo約定確認"),
-          entryDate,
-          dte: Math.max(0, Math.ceil((Date.parse(existing.expiryDate) - Date.parse(entryDate)) / 86400000)),
-          optionLegs: existing.optionLegs.map((leg) =>
-            leg.id === callLeg?.id && !leg.premiumUSD ? { ...leg, premiumUSD: fillEvidence.callHistory?.price ?? pair.callPosition.premiumOpenPrice ?? leg.premiumUSD } :
-            leg.id === putLeg?.id && !leg.premiumUSD ? { ...leg, premiumUSD: fillEvidence.putHistory?.price ?? pair.putPosition.premiumOpenPrice ?? leg.premiumUSD } : leg,
-          ),
-          syntheticForwardTicket: {
-            ...existing.syntheticForwardTicket,
-            ticketId: parentOrderId ?? existing.syntheticForwardTicket?.ticketId,
-            orderId: parentOrderId ?? existing.syntheticForwardTicket?.orderId,
-            parentHistoryId: parentHistory?.id ?? existing.syntheticForwardTicket?.parentHistoryId,
-            parentTradeDate: parentHistory?.tradeDate ?? existing.syntheticForwardTicket?.parentTradeDate,
-            netFillPriceUSD: parentNetFill ?? existing.syntheticForwardTicket?.netFillPriceUSD,
-            actualTotalCommissionUSD: parentCommission ?? existing.syntheticForwardTicket?.actualTotalCommissionUSD,
-            netFillSource: parentNetFill === undefined ? existing.syntheticForwardTicket?.netFillSource : "saxo_parent",
-            actualTotalCommissionSource: parentCommission === undefined ? existing.syntheticForwardTicket?.actualTotalCommissionSource : "saxo_parent",
-          },
-          optionEntryExecutions: [
-            ...(existing.optionEntryExecutions ?? []),
-            ...(callLeg && !existingEntryLegIds.has(callLeg.id) ? [createEntryExecution(callLeg.id, fillEvidence.callHistory, pair.callPosition, callLeg.quantity)] : []),
-            ...(putLeg && !existingEntryLegIds.has(putLeg.id) ? [createEntryExecution(putLeg.id, fillEvidence.putHistory, pair.putPosition, putLeg.quantity)] : []),
-          ],
-          fixtureMeta: {
-            ...existing.fixtureMeta!,
-            notes: "Saxo SyntheticUnderlying親注文または二脚を根拠に約定確認待ちとして復旧しました。3-Aで約定確認を保存してください。",
-          },
-        };
-        upsertSimulation(upgraded);
-        if (openEditor) {
-          selectSimulation(upgraded.id);
-          setIsEditorOpen(true);
-          setEditorFocusRequest({ anchorId: "option-entry-executions", requestId: Date.now() });
-        }
-        setQuoteStatus(`Saxo親注文 ${parentOrderId ?? ""} と二脚の約定履歴を統合し、約定確認待ちの3-Aデータへ復旧しました。`);
+    if (reviewedMode === "position_only" || reviewedMode === "fills") {
+      const existing = findSaxoSyntheticForwardSimulationForPair(pair, useOptionsStore.getState().simulations, fillEvidence.parentHistory?.orderId);
+      const recoverableDraft = existing?.saxoSyntheticImport?.accountingStatus === "unmatched" || Boolean(existing && ["planned", "entry_confirmation"].includes(existing.status) && existing.fixtureMeta?.broker === "SaxoBank");
+      const canUpdate = reviewedMode === "fills" && recoverableDraft && existing && pair.callPosition.uic !== undefined && pair.putPosition.uic !== undefined &&
+        !existing.entryDate && !existing.optionEntryExecutions?.length && !existing.optionCloseExecutions?.length && existing.optionLegs.length === 2 && existing.optionLegs.every(leg => leg.premiumUSD === undefined || leg.premiumUSD === null) &&
+        existing.optionLegs.some(leg => leg.type === "call" && leg.side === "buy" && leg.saxoAccountKey === pair.accountKey && leg.saxoPositionId === (pair.callPosition.positionId ?? pair.callPosition.id) && leg.saxoUic === pair.callPosition.uic && leg.strikeUSD === pair.strike && leg.expiryDate === pair.expiry && leg.quantity === pair.quantity) &&
+        existing.optionLegs.some(leg => leg.type === "put" && leg.side === "sell" && leg.saxoAccountKey === pair.accountKey && leg.saxoPositionId === (pair.putPosition.positionId ?? pair.putPosition.id) && leg.saxoUic === pair.putPosition.uic && leg.strikeUSD === pair.strike && leg.expiryDate === pair.expiry && leg.quantity === pair.quantity);
+      const conflicts = findSyntheticOpeningConflicts(pair, [...fillEvidence.callHistories, ...fillEvidence.putHistories], useOptionsStore.getState().simulations, canUpdate ? existing?.id : undefined);
+      if (conflicts.length) {
+        if (conflicts.length === 1) selectSimulation(conflicts[0]);
+        setQuoteStatus(conflicts.length === 1 ? "同じ脚の正式記録または照合が必要な既存記録があります。元の記録を確認してください。新規作成はしていません。" : "同じ脚に該当する既存記録が複数あります。元の記録を確認してください。新規作成はしていません。");
         return;
       }
-      selectSimulation(existing.id);
-      setIsEditorOpen(true);
-      setEditorFocusRequest({ anchorId: "option-entry-executions", requestId: Date.now() });
-      setQuoteStatus(existing.status === "entry_confirmation" ? "このSynthetic Forward候補は約定確認待ちです。3-Aで確認してください。" : existing.status === "open" ? "このSynthetic Forward候補は建玉中として統合済みです。3-Aで確認してください。" : "このSynthetic Forward候補はすでに統合下書きへ反映済みです。3-Aで確認してください。");
+      if (existing && !canUpdate) { selectSimulation(existing.id); setQuoteStatus("同じ二脚の記録があるため新規作成・上書きをしませんでした。"); return; }
+      const asOf = [pair.callPosition.fetchedAt, pair.putPosition.fetchedAt].filter(Boolean).sort().at(-1) ?? "";
+      if (!Number.isFinite(Date.parse(asOf)) || !pair.accountKey || !pair.ticker || !Number.isInteger(pair.quantity) || pair.quantity <= 0 || !Number.isFinite(pair.strike) || pair.strike <= 0 || !isValidCalendarDate(pair.expiry) || pair.callPosition.accountKey !== pair.accountKey || pair.putPosition.accountKey !== pair.accountKey || !pair.callPosition.underlyingIdentity || pair.callPosition.underlyingIdentity !== pair.putPosition.underlyingIdentity) {
+        setQuoteStatus("二脚の口座・原資産・数量・満期・取得時刻を一意に確認できないため、保存していません。"); return;
+      }
+      const allFills = [...fillEvidence.callHistories, ...fillEvidence.putHistories];
+      const directFills = reviewedMode === "fills" && hasReviewedSyntheticAccountingEvidence(pair, fillEvidence);
+      if (reviewedMode === "fills" && !directFills) { setQuoteStatus("両脚の開始約定・通貨・費用の出所または契約倍率を確認できないため保存しませんでした。"); return; }
+      const id = existing?.id ?? `saxo-synthetic-${pair.callPosition.positionId ?? pair.callPosition.id}-${pair.putPosition.positionId ?? pair.putPosition.id}`;
+      const callId = existing?.optionLegs.find(leg => leg.type === "call" && leg.side === "buy")?.id ?? `${id}-call`;
+      const putId = existing?.optionLegs.find(leg => leg.type === "put" && leg.side === "sell")?.id ?? `${id}-put`;
+      const average = (items: SaxoHistoryDiscoveryItem[]) => items.reduce((sum, item) => sum + item.price! * Math.abs(item.quantity!), 0) / items.reduce((sum, item) => sum + Math.abs(item.quantity!), 0);
+      const entryDate = directFills ? allFills.map(item => item.tradeDate!).sort()[0] : "";
+      const simulation = {
+        id, status: "open", name: `${pair.ticker} Synthetic Forward / ${directFills ? "開始実績確認済み" : "開始実績未照合"}`, ticker: pair.ticker,
+        underlyingName: pair.callPosition.underlyingName ?? pair.putPosition.underlyingName ?? "", strategyType: "synthetic_forward",
+        currentPriceUSD: [pair.callPosition.currentStockPrice, pair.putPosition.currentStockPrice].find(value => value !== undefined && Number.isFinite(value) && value > 0),
+        fxRateJPY: undefined, accountCode: pair.accountCode, accountEnvironment: pair.accountCode === "N" ? "PROD_N_USD_SETTLEMENT" : activeWorkspace === "demo" ? "DEMO_JPY_BASE" : "PROD_P_JPY_SETTLEMENT",
+        entryDate, expiryDate: pair.expiry, dte: directFills ? Math.ceil((Date.parse(`${pair.expiry}T00:00:00Z`) - Date.parse(`${entryDate}T00:00:00Z`)) / 86400000) : undefined, accountCurrency: pair.accountCode === "N" ? "USD" : "JPY", stockPosition: null,
+        optionLegs: [
+          { id: callId, type: "call", side: "buy", strikeUSD: pair.strike, premiumUSD: directFills ? average(fillEvidence.callHistories) : undefined, quantity: pair.quantity, contractSize: pair.callPosition.contractSize, contractSizeSourceField: pair.callPosition.contractSizeSourceField, expiryDate: pair.expiry, assignmentPolicy: "unknown", brokerSymbol: pair.callPosition.instrumentCode, saxoAccountKey: pair.accountKey, saxoPositionId: pair.callPosition.positionId ?? pair.callPosition.id, saxoUic: pair.callPosition.uic },
+          { id: putId, type: "put", side: "sell", strikeUSD: pair.strike, premiumUSD: directFills ? average(fillEvidence.putHistories) : undefined, quantity: pair.quantity, contractSize: pair.putPosition.contractSize, contractSizeSourceField: pair.putPosition.contractSizeSourceField, expiryDate: pair.expiry, assignmentPolicy: "unknown", brokerSymbol: pair.putPosition.instrumentCode, saxoAccountKey: pair.accountKey, saxoPositionId: pair.putPosition.positionId ?? pair.putPosition.id, saxoUic: pair.putPosition.uic },
+        ],
+        optionEntryExecutions: directFills ? [...fillEvidence.callHistories.map(item => ({ item, legId: callId, position: pair.callPosition })), ...fillEvidence.putHistories.map(item => ({ item, legId: putId, position: pair.putPosition }))].map(({ item, legId, position }) => ({ id: `saxo-entry-${item.brokerHistoryId ?? item.tradeId ?? item.id}`, legId, tradeDate: item.tradeDate!, contracts: Math.abs(item.quantity!), fillPriceUSD: item.price!, settlementCurrency: pair.accountCode === "N" ? "USD" : "JPY", commissionUSD: pair.accountCode === "N" ? Math.abs(item.transactionCost!) : undefined, commissionSource: pair.accountCode === "N" ? item.transactionCostSource === "direct" ? "saxo_actual" : "saxo_derived_same_currency_booked_difference" : undefined, brokerBookedAmountJPY: pair.accountCode === "P" ? item.bookedAmountAccountCurrency : undefined, brokerPremiumJPY: pair.accountCode === "P" ? item.premiumAmount : undefined, brokerTransactionCostJPY: pair.accountCode === "P" ? Math.abs(item.transactionCost!) : undefined, inputMode: pair.accountCode === "N" ? "USD_EXECUTION_CALC" : "P_JPY_BROKER_STATEMENT", source: "saxo_api_estimate", saxoSourceType: "history", historyCompletionStatus: "matched", historyCandidateIds: item.relatedCandidateKeys?.length ? item.relatedCandidateKeys : [item.id], saxoPositionId: position.positionId ?? position.id, saxoUic: position.uic, confirmed: true })) : [], optionCloseExecutions: [], brokerMarginJPY: undefined, referenceFxRateJPY: undefined,
+        marginBufferMultiplier: settings.defaultMarginBufferMultiplier, denominatorMode: "cash_secured", taxProfileId: "japan_derivative_separate_tax_user_confirm", nisaExpectedAnnualReturnPct: settings.defaultNisaExpectedAnnualReturnPct, beginnerMode: settings.beginnerMode,
+        saxoSyntheticImport: { source: "Saxo.PositionView", positionAsOf: asOf, accountingStatus: directFills ? "matched" : "unmatched", reason: directFills ? undefined : "現在保有のみ保存。開始約定は未照合です。" },
+        fixtureMeta: { source: activeWorkspace === "demo" ? "demo" : "live", isRealMoney: activeWorkspace !== "demo", broker: "SaxoBank", purpose: "development-fixture", createdAt: asOf, notes: directFills ? "利用者が確認した脚別開始実績を保存しました。" : "現在保有を保存。開始実績は未照合です。", saxoAccountKey: pair.accountKey },
+      } as unknown as TradeSimulation;
+      const reviewed = existing && canUpdate ? { ...existing, status: "open" as const, name: existing.name === `${pair.ticker} Synthetic Forward / 開始実績未照合` ? simulation.name : existing.name, fixtureMeta: existing.fixtureMeta?.notes === "現在保有を保存。開始実績は未照合です。" ? { ...existing.fixtureMeta, notes: "利用者が確認した脚別開始実績を保存しました。" } : existing.fixtureMeta, entryDate: simulation.entryDate, dte: simulation.dte, optionLegs: simulation.optionLegs.map(leg => ({ ...existing.optionLegs.find(old => old.id === leg.id)!, premiumUSD: leg.premiumUSD })), optionEntryExecutions: simulation.optionEntryExecutions, saxoSyntheticImport: simulation.saxoSyntheticImport } : simulation;
+      if (directFills && (!selected || selected.saxoSyntheticImport?.accountingStatus === "unmatched")) setKeepSaxoHistoryView(true);
+      const result = existing && canUpdate ? useOptionsStore.getState().commitSaxoSyntheticReview(activeWorkspace, existing, reviewed) : useOptionsStore.getState().commitSaxoSyntheticPosition(activeWorkspace, reviewed);
+      if (!result.ok) { setQuoteStatus(result.reason ?? "現在保有を保存できませんでした。"); return; }
+      setIsEditorOpen(false);
+      setQuoteStatus(directFills ? "両脚の約定と費用の出所を確認して記録しました。" : "現在保有を開始実績未照合として記録しました。日付・価格・費用を推定せず、損益には含めません。");
       return;
     }
-    const id = `saxo-synthetic-draft-${pair.callPosition.id}-${pair.putPosition.id}`;
-    const recoverConfirmedParent = forceEntryConfirmation && isFilled;
-    const simulation: TradeSimulation = {
-      id,
-      status: recoverConfirmedParent ? "open" : isEntryConfirmation ? "entry_confirmation" : "planned",
-      name: `${pair.ticker} Synthetic Forward / ${recoverConfirmedParent ? "Saxo約定済み" : isEntryConfirmation ? "Saxo約定確認" : "API取込下書き"}`,
-      ticker: pair.ticker,
-      underlyingName: pair.callPosition.underlyingName ?? pair.putPosition.underlyingName ?? "",
-      strategyType: "synthetic_forward",
-      currentPriceUSD: pair.callPosition.currentPrice ?? pair.putPosition.currentPrice ?? 0,
-      fxRateJPY: selected?.fxRateJPY ?? 0,
-      accountCode: pair.accountCode,
-      accountEnvironment: pair.accountCode === "N" ? "PROD_N_USD_SETTLEMENT" : activeWorkspace === "demo" ? "DEMO_JPY_BASE" : "PROD_P_JPY_SETTLEMENT",
-      entryDate,
-      expiryDate: pair.expiry,
-      dte: Math.max(0, Math.ceil((Date.parse(pair.expiry) - Date.parse(entryDate)) / 86400000)),
-      accountCurrency: pair.accountCode === "N" ? "USD" : "JPY",
-      referenceFxRateJPY: selected?.referenceFxRateJPY ?? selected?.fxRateJPY ?? 0,
-      stockPosition: null,
-      optionLegs: [
-        { id: `${id}-call`, type: "call", side: "buy", strikeUSD: pair.strike, premiumUSD: isEntryConfirmation ? fillEvidence.callHistory?.price ?? pair.callPosition.premiumOpenPrice ?? 0 : 0, quantity: pair.quantity, expiryDate: pair.expiry, assignmentPolicy: "unknown", brokerSymbol: pair.callPosition.instrumentCode, saxoAccountKey: pair.accountKey, saxoPositionId: pair.callPosition.positionId ?? pair.callPosition.id, saxoUic: pair.callPosition.uic },
-        { id: `${id}-put`, type: "put", side: "sell", strikeUSD: pair.strike, premiumUSD: isEntryConfirmation ? fillEvidence.putHistory?.price ?? pair.putPosition.premiumOpenPrice ?? 0 : 0, quantity: pair.quantity, expiryDate: pair.expiry, putIntent: "accept_assignment", assignmentPolicy: "unknown", brokerSymbol: pair.putPosition.instrumentCode, saxoAccountKey: pair.accountKey, saxoPositionId: pair.putPosition.positionId ?? pair.putPosition.id, saxoUic: pair.putPosition.uic },
-      ],
-      syntheticForwardTicket: {
-        ticketId: parentOrderId,
-        orderId: parentOrderId,
-        parentHistoryId: parentHistory?.id,
-        parentTradeDate: parentHistory?.tradeDate,
-        netFillPriceUSD: parentNetFill,
-        actualTotalCommissionUSD: parentCommission,
-        netFillSource: parentNetFill === undefined ? undefined : "saxo_parent",
-        actualTotalCommissionSource: parentCommission === undefined ? undefined : "saxo_parent",
-      },
-      optionEntryExecutions: isEntryConfirmation ? [createEntryExecution(`${id}-call`, fillEvidence.callHistory, pair.callPosition, pair.quantity), createEntryExecution(`${id}-put`, fillEvidence.putHistory, pair.putPosition, pair.quantity)].map((execution) => recoverConfirmedParent ? { ...execution, confirmed: true, memo: "入力元: Saxo SyntheticUnderlying親注文 + Saxo取引履歴。二脚の正式保存済み記録から親シンセティック建玉を復旧しました。" } : execution) : [], optionCloseExecutions: [], brokerMarginJPY: 0, brokerMarginUSD: 0, marginBufferMultiplier: 1, marginUsagePercent: 0, availableCashJPY: 0,
-      denominatorMode: "cash_secured", taxProfileId: "japan_derivative_separate_tax_user_confirm", nisaExpectedAnnualReturnPct: settings.defaultNisaExpectedAnnualReturnPct, beginnerMode: settings.beginnerMode,
-      fixtureMeta: { source: activeWorkspace === "demo" ? "demo" : "live", isRealMoney: activeWorkspace !== "demo", broker: "SaxoBank", purpose: "development-fixture", createdAt: entryDate, notes: recoverConfirmedParent ? "Saxo SyntheticUnderlying親注文と正式保存済み二脚を根拠に、親シンセティック建玉だけを復旧しました。" : isEntryConfirmation ? "Saxo SyntheticUnderlying親注文または二脚を根拠に約定確認待ちとして復旧しました。3-Aで約定確認を保存してください。" : parentHistory ? "Saxo SyntheticUnderlying親注文を一次根拠に二脚を統合した下書きです。3-Aで約定実績と割当確認を完了してください。" : "Saxo現在建玉の二脚を統合した下書きです。親注文のネット約定価格・総手数料は未照合です。", saxoAccountKey: pair.accountKey },
-    };
-    upsertSimulation(simulation); selectSimulation(simulation.id); setIsEditorOpen(true); setEditorFocusRequest({ anchorId: "option-entry-executions", requestId: Date.now() });
-    setQuoteStatus(recoverConfirmedParent ? `Saxo親注文 ${parentOrderId ?? ""} と正式保存済み二脚を根拠に、親Synthetic Forward建玉だけを復旧しました。` : isEntryConfirmation ? `C${pair.strike}買い/P${pair.strike}売りを約定確認待ちのSynthetic Forwardとして復旧し、該当する3-Aへ移動しました。` : parentHistory ? `Saxo親注文 ${parentOrderId ?? ""} のネット約定価格を根拠に、C${pair.strike}買い/P${pair.strike}売りを一件のSynthetic Forward下書きへ反映しました。` : "C買い/P売りを一件のSynthetic Forward下書きへ統合しました。親注文の約定実績を3-Aで確認してください。");
+    setQuoteStatus("取得した二脚を確認し、保存方法を選択してください。未確認の開始値は保存しません。");
   };
 
   const linkSaxoPositionToExistingSimulation = (
@@ -1442,6 +1375,10 @@ export default function App() {
       setQuoteStatus("このSaxo建玉はN口座現物株ではないため、P→N株式移管として記録できません。");
       return false;
     }
+    if (!hasVerifiedSaxoTransferEvidence()) {
+      setQuoteStatus("P口座からN口座への移管を裏付ける入出庫明細等が未確認です。現物保有は変更せず、根拠を確認してください。");
+      return false;
+    }
     const sourceSimulation = findPnStockTransferSourceSimulation(position, sourceSimulationId);
     if (!sourceSimulation?.stockAcquisition?.enabled) {
       setQuoteStatus("対応するP口座の権利行使済み建玉が見つかりません。6-A現物株取得を確認してから移管記録を作成してください。");
@@ -1607,21 +1544,36 @@ export default function App() {
       setQuoteStatus(errorMessage);
       return { errorMessage };
     }
+    const uniqueStockItem = findSaxoAssignmentStockAcquisitionItem(item, saxoHistoryCandidates);
+    if (!uniqueStockItem || uniqueStockItem.id !== stockItem.id) {
+      const errorMessage = "口座・銘柄・契約倍率・株数・単価・日付が一致する現物株履歴を一意に確認できません。";
+      setQuoteStatus(errorMessage);
+      return { errorMessage };
+    }
     const target = resolvedTarget.simulation;
-    const leg = resolvedTarget.leg;
     const existingAcquisition = target.stockAcquisition;
     const alreadyLinked =
       existingAcquisition?.enabled &&
       (historyKeys.includes(existingAcquisition.sourceCandidateId ?? "") ||
         historyKeys.includes(existingAcquisition.sourceTradeId ?? "") ||
         stockKeys.includes(existingAcquisition.sourceStockCandidateId ?? ""));
-    const shares = stockItem.quantity !== undefined ? Math.abs(stockItem.quantity) : Math.abs(item.quantity ?? leg.quantity) * 100;
-    const priceUSD = stockItem.price ?? item.strike ?? leg.strikeUSD;
-    const acquisitionDate = stockItem.tradeDate ?? item.tradeDate ?? formatLocalDate();
+    const shares = stockItem.quantity === undefined ? undefined : Math.abs(stockItem.quantity);
+    const priceUSD = stockItem.price;
+    const acquisitionDate = stockItem.tradeDate;
     const accountEnvironment: TradeSimulation["accountEnvironment"] =
       target.accountEnvironment === "PROD_N_USD_SETTLEMENT" ? "PROD_N_USD_SETTLEMENT" : "PROD_P_JPY_SETTLEMENT";
-    if (!Number.isFinite(shares) || shares <= 0 || !Number.isFinite(priceUSD) || priceUSD <= 0) {
-      const errorMessage = "権利行使候補を作成できませんでした。現物株の株数または取得単価が未取得です。Saxo履歴を確認してください。";
+    if (shares === undefined || !Number.isFinite(shares) || shares <= 0 || priceUSD === undefined || !Number.isFinite(priceUSD) || priceUSD <= 0 || !acquisitionDate) {
+      const errorMessage = "権利行使候補を作成できませんでした。現物株履歴の株数・取得単価・取得日を確認してください。";
+      setQuoteStatus(errorMessage);
+      return { errorMessage };
+    }
+    if (existingAcquisition?.enabled && existingAcquisition.confirmationStatus === "confirmed") {
+      const errorMessage = "確認済みの株式取得記録があるため、候補で上書きしません。";
+      setQuoteStatus(errorMessage);
+      return { errorMessage };
+    }
+    if (existingAcquisition?.enabled && (existingAcquisition.source !== "saxo_history" || !alreadyLinked)) {
+      const errorMessage = "既存の株式取得記録と照合できないため、候補で上書きしません。";
       setQuoteStatus(errorMessage);
       return { errorMessage };
     }
@@ -1647,17 +1599,16 @@ export default function App() {
     };
     const nextSimulation: TradeSimulation = {
       ...target,
-      status: "assigned",
-      stockPosition: {
-        shares,
-        averageCostUSD: priceUSD,
-        denominatorPriceMode: target.stockPosition?.denominatorPriceMode ?? "current_price",
-        customDenominatorPriceUSD: target.stockPosition?.customDenominatorPriceUSD,
-        canSellAtStrike: target.stockPosition?.canSellAtStrike,
-      },
-      stockAcquisition: alreadyLinked ? { ...existingAcquisition, ...nextStockAcquisition } : nextStockAcquisition,
+      stockAcquisition: alreadyLinked ? existingAcquisition : nextStockAcquisition,
     };
-    upsertSimulation(nextSimulation);
+    if (!alreadyLinked) {
+      const result = useOptionsStore.getState().commitSaxoAcquisition(activeWorkspace, target, nextSimulation);
+      if (!result.ok) {
+        const errorMessage = result.reason ?? "候補の保存に失敗しました。";
+        setQuoteStatus(errorMessage);
+        return { errorMessage };
+      }
+    }
     setQuoteStatus("Saxo履歴から権利行使候補を作成しました。6-A. 現物株の取得記録で株数と取得単価を確認してください。");
     setActiveView("positions");
     selectSimulation(target.id);
@@ -2138,8 +2089,17 @@ export default function App() {
     isDetailOpen: isSaxoDetailOpen,
     strategyLedger: useOptionsStore.getState().strategyLedgersByWorkspace[activeWorkspace],
     onCommitSpread: async (prepared: import("@/domain/strategyLedger").PreparedStrategyImport, requestRevision: number) => {
+      if (prepared.candidate.historicalClose && !selected) setKeepSaxoHistoryView(true);
       const result = await useOptionsStore.getState().commitSpreadImport(prepared, requestRevision);
-      if (result.strategyId) { openSyntheticForwardDashboard(result.strategyId); setPositionFocusSimulationId(result.strategyId); }
+      if (result.strategyId) {
+        try {
+          if (prepared.candidate.historicalClose) {
+            setActiveView("positions"); setJournalFocusSimulationId(null); setPositionFocusSimulationId(null); setDashboardHistoryOpen(false); setIsEditorOpen(false);
+            setQuoteStatus("決済済みスプレッドを保存しました。終了履歴から確認できます。");
+            window.setTimeout(() => document.getElementById("position-dashboard")?.scrollIntoView({ behavior: "smooth", block: "start" }), 50);
+          } else { openSyntheticForwardDashboard(result.strategyId); setPositionFocusSimulationId(result.strategyId); }
+        } catch { return { ...result, displayError: "保存は完了しましたが、画面切替に失敗しました。建玉一覧から確認してください。" }; }
+      }
       return result;
     },
     workspace: activeWorkspace,
@@ -2148,14 +2108,14 @@ export default function App() {
     onApplyAccountState: updateAccountState,
     onOrdersChange: setSaxoOrderCandidates,
     onPositionsChange: setSaxoPositionCandidates,
+    onHoldingObservationChange: setHoldingObservation,
     onHistoryCandidatesChange: setSaxoHistoryCandidates,
     onHistoryFetchStateChange: setSaxoHistoryFetchState,
     onCreateHistoryDraft: applySaxoHistoryDraftToSelectedSimulation,
     onCreateAssignmentDraft: applySaxoAssignmentDraftToSelectedSimulation,
     onCreatePositionDraft: createSimulationFromSaxoPosition,
     onConfirmCompositeCorrection: confirmSaxoCompositeCorrection,
-    onCreateSyntheticForwardDraft: (pair: SaxoSyntheticForwardPair, historyItems?: SaxoHistoryDiscoveryItem[], options?: { forceEntryConfirmation?: boolean }) => createSyntheticForwardFromSaxoPositions(pair, historyItems, true, options?.forceEntryConfirmation),
-    onRecoverSyntheticForwardDraft: (pair: SaxoSyntheticForwardPair, historyItems?: SaxoHistoryDiscoveryItem[]) => createSyntheticForwardFromSaxoPositions(pair, historyItems, false),
+    onCreateSyntheticForwardDraft: (pair: SaxoSyntheticForwardPair, historyItems?: SaxoHistoryDiscoveryItem[], options?: { forceEntryConfirmation?: boolean; mode?: "position_only" | "fills" }) => createSyntheticForwardFromSaxoPositions(pair, historyItems, true, options?.forceEntryConfirmation, options?.mode),
     onLinkPositionToExisting: linkSaxoPositionToExistingSimulation,
     onCreateStockTransferFromPosition: createStockTransferFromSaxoPosition,
     stockTransfers,
@@ -2168,6 +2128,7 @@ export default function App() {
       window.setTimeout(() => document.getElementById("position-dashboard")?.scrollIntoView({ behavior: "smooth", block: "start" }), 50);
     },
     onOpenWheelManagement: openWheelManagement,
+    onOpenStockObservation: openStockObservation,
     onOpenExitOrderRule: openSaxoExitOrderRule,
     onDownloadJson: downloadJson,
     onPendingStateChange: setSaxoHasPendingReflection,
@@ -2215,7 +2176,7 @@ export default function App() {
         })()
       : yearlyPerformanceSummary;
 
-  if (!selected) {
+  if (!selected || selected.saxoSyntheticImport?.accountingStatus === "unmatched" || (keepSaxoHistoryView && !isEditorOpen && !positionFocusSimulationId)) {
     return (
       <main className="min-h-screen bg-slate-100 text-slate-950">
         {!hasAcceptedNotice ? <FirstRunNotice onAccept={acceptFirstRunNotice} /> : null}
@@ -2235,7 +2196,7 @@ export default function App() {
           onRefreshQuote={refreshAllQuotes}
           onRefreshFx={refreshAllFx}
           externalQuoteModeLabel={externalQuoteModeLabel}
-          quoteStatus=""
+          quoteStatus={quoteStatus}
         />
         <input ref={importInputRef} className="hidden" type="file" accept="application/json,.json" onChange={(event) => void importJson(event.target.files?.[0] ?? null)} />
         <div
@@ -2245,6 +2206,7 @@ export default function App() {
         >
           {isGuideOpen ? <UserGuide onClose={() => setIsGuideOpen(false)} /> : null}
           {isDataOpen ? <DataPanel externalQuoteModeLabel={externalQuoteModeLabel} onClose={() => setIsDataOpen(false)} /> : null}
+          {selected?.saxoSyntheticImport?.accountingStatus === "unmatched" ? <section className="rounded-md border border-amber-200 bg-amber-50 p-3 text-sm text-amber-950"><strong>{selected.ticker} Synthetic Forward: 保存済み・開始実績未照合</strong><p>現在保有のみを保存しました。開始日・約定価格・費用・証拠金を推定せず、損益・年率・成績集計には含めていません。保有確認時点: {selected.saxoSyntheticImport.positionAsOf}</p></section> : null}
           {activeView === "performance" ? (
             <PerformanceView
               summary={yearlyPerformanceSummaryForView}
@@ -2319,7 +2281,7 @@ export default function App() {
                   />
                 </div>
               ) : null}
-              <section className="rounded-lg border border-slate-200 bg-white p-6 shadow-sm">
+              {!selected ? <section className="rounded-lg border border-slate-200 bg-white p-6 shadow-sm">
                 <h2 className="text-lg font-bold text-slate-950">
                   {activeWorkspace === "demo" ? "デモ口座の建玉がありません" : "リアル口座の建玉がありません"}
                 </h2>
@@ -2333,7 +2295,7 @@ export default function App() {
                   <Plus size={16} />
                   新規建玉
                 </button>
-              </section>
+              </section> : null}
               <div id="saxo-api-details" ref={saxoApiDetailsRef} tabIndex={-1} className="scroll-mt-4 focus:outline-none">
                 <CollapsibleSection
                   title="Saxo API詳細"
@@ -2344,7 +2306,7 @@ export default function App() {
                 >
                   <SaxoReadOnlyPanel
                     {...saxoReadOnlyPanelProps}
-                    onRequestClose={() => setIsSaxoDetailOpen(false)}
+                    onRequestClose={() => { setIsSaxoDetailOpen(false); setKeepSaxoHistoryView(false); }}
                   />
                 </CollapsibleSection>
               </div>
@@ -2365,6 +2327,8 @@ export default function App() {
               </CollapsibleSection>
               {activeWorkspace === "live" ? (
                 <WheelPanel
+                  observation={holdingObservation}
+                  onReviewAcquisition={id => { const item = simulations.find(simulation => simulation.id === id); const task = item && getWorkflowTasks(item)[0]; if (task) goToWorkflowTask(id, task); }}
                   cycles={wheelCycles}
                   events={wheelEvents}
                   stockTransfers={stockTransfers}
@@ -2648,6 +2612,7 @@ export default function App() {
                 canUseExternalQuotes={canUseExternalQuotes}
                 externalQuoteModeLabel={externalQuoteModeLabel}
                 onChange={upsertSimulation}
+                onConfirmSaxoAcquisition={(expected, next) => useOptionsStore.getState().commitSaxoAcquisition(activeWorkspace, expected, next)}
                 saxoHistoryCandidates={saxoHistoryCandidates}
                 saxoOrders={saxoOrderCandidates}
                 onDiscardDraft={(id) => {
@@ -3119,9 +3084,11 @@ export default function App() {
               <CollapsibleSection
                 title={compactCoveredCallMode ? "ホイール管理詳細" : undefined}
                 subtitle={compactCoveredCallMode ? "主判断後、ホイール状態を確認する場合に開きます。" : undefined}
-                collapsed={compactCoveredCallMode}
+                collapsed={compactCoveredCallMode && !wheelFocusRequest?.stockIdentity}
               >
                 <WheelPanel
+                  observation={holdingObservation}
+                  onReviewAcquisition={id => { const item = simulations.find(simulation => simulation.id === id); const task = item && getWorkflowTasks(item)[0]; if (task) goToWorkflowTask(id, task); }}
                   cycles={wheelCycles}
                   events={wheelEvents}
                   stockTransfers={stockTransfers}
@@ -3129,9 +3096,9 @@ export default function App() {
                   stockEvaluationsByCycleId={stockEvaluationsByWheelId}
                   focusRequest={wheelFocusRequest}
                   onCreateFromSelected={
-                    (selected.accountEnvironment === "PROD_N_USD_SETTLEMENT" || selected.accountCode === "N") &&
+                    isPendingSaxoStockAcquisition(selected) || ((selected.accountEnvironment === "PROD_N_USD_SETTLEMENT" || selected.accountCode === "N") &&
                     (selected.strategyType === "short_put" || selected.strategyType === "synthetic_forward") &&
-                    selected.optionLegs.some((leg) => leg.type === "put" && leg.side === "sell")
+                    selected.optionLegs.some((leg) => leg.type === "put" && leg.side === "sell"))
                       ? undefined
                       : () => createWheelCycleFromSimulation(selected)
                   }

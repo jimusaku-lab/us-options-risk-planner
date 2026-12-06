@@ -169,6 +169,7 @@ export function calculateTotalPremiumPaidUSD(simulation: TradeSimulation): numbe
 }
 
 export function calculateNetInitialPremiumJPY(simulation: TradeSimulation): number {
+  if (simulation.saxoSyntheticImport?.accountingStatus === "unmatched") return Number.NaN;
   const entrySummary = calculateOptionEntryExecutionSummary(simulation);
   if (entrySummary?.netPremiumJPY !== undefined) return entrySummary.netPremiumJPY;
   if (simulation.accountEnvironment === "PROD_N_USD_SETTLEMENT") {
@@ -179,6 +180,7 @@ export function calculateNetInitialPremiumJPY(simulation: TradeSimulation): numb
 }
 
 export function calculateNetInitialPremiumUSD(simulation: TradeSimulation): number {
+  if (simulation.saxoSyntheticImport?.accountingStatus === "unmatched") return Number.NaN;
   const entrySummary = calculateOptionEntryExecutionSummary(simulation);
   if (entrySummary?.netPremiumUSD !== undefined) return entrySummary.netPremiumUSD;
   if (simulation.brokerSettlement?.netCashflowUSD !== undefined) return simulation.brokerSettlement.netCashflowUSD;
@@ -186,6 +188,7 @@ export function calculateNetInitialPremiumUSD(simulation: TradeSimulation): numb
 }
 
 export function calculateTotalFeesJPY(simulation: TradeSimulation): number {
+  if (simulation.saxoSyntheticImport?.accountingStatus === "unmatched") return Number.NaN;
   const entrySummary = calculateOptionEntryExecutionSummary(simulation);
   if (entrySummary?.transactionCostJPY !== undefined) return entrySummary.transactionCostJPY;
   if (simulation.accountEnvironment === "PROD_N_USD_SETTLEMENT") {
@@ -201,6 +204,7 @@ export function calculateTotalFeesJPY(simulation: TradeSimulation): number {
 }
 
 export function calculateTotalFeesUSD(simulation: TradeSimulation): number {
+  if (simulation.saxoSyntheticImport?.accountingStatus === "unmatched") return Number.NaN;
   const entrySummary = calculateOptionEntryExecutionSummary(simulation);
   if (entrySummary?.commissionUSD !== undefined) return entrySummary.commissionUSD;
   if (simulation.brokerSettlement) {

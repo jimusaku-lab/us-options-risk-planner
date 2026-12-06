@@ -14,7 +14,7 @@ export function calculatePositionBasisEvaluation(simulation: TradeSimulation, cu
   if (simulation.currentValuationBasis?.kind !== "saxo-position") return result;
   const stored = storedSaxoValuation(simulation);
   const fx = resolveCurrentEstimateFx(simulation,currentFx);
-  const denominator = result.conservative.currency === "USD" ? result.conservative.denominator : undefined;
+  const denominator = result.reference.currency === "USD" ? result.reference.denominator : undefined;
   const pct = stored.amount !== undefined && positive(denominator) ? stored.amount / denominator * 100 : undefined;
   const entries = result.legs.flatMap(({leg})=>activeSpreadEntries(simulation,leg));
   const dates = new Set(entries.map(e=>e.tradeDate));
@@ -24,7 +24,7 @@ export function calculatePositionBasisEvaluation(simulation: TradeSimulation, cu
     basis:"reference", valuationSource:"saxo-position", currency:"USD", kind:stored.amount === undefined ? "missing" : "available",
     amount:stored.amount, reason:stored.reason, denominator, periodReturnPct:pct,
     annualizedReturnPct:pct !== undefined && positive(days) ? pct*365/days : undefined,
-    rateReason:!positive(denominator)?"同一通貨の分母 未確認":!positive(days)?"保有日数 未確認":undefined,
+    rateReason:!positive(denominator)?result.reference.rateReason ?? "同一通貨の分母 未確認":!positive(days)?"保有日数 未確認":undefined,
     referenceJPY:stored.amount !== undefined && fx.kind === "resolved" ? Math.round(stored.amount*fx.rateJPYPerUSD):undefined,
     evaluatedLegIds:result.legs.map(({leg})=>leg.id),
   }, hint:"Saxo評価（取引通貨USD）。取引損益＋符号付き取引費用。アプリ手数料の再控除なし。", needsPricePreview:stored.amount === undefined };

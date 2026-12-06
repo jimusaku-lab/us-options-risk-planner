@@ -362,6 +362,7 @@ export function calculateYearlyPerformanceSummary(
   simulations: TradeSimulation[],
   year: number,
 ): YearlyPerformanceSummary {
+  simulations = simulations.filter(simulation => simulation.saxoSyntheticImport?.accountingStatus !== "unmatched");
   const monthly = months.map<YearlyPerformanceMonthlyRow>((month) => ({
     month,
     label: `${month}月`,

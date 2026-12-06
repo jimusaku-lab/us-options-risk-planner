@@ -1,6 +1,7 @@
 import type { OptionEntryExecution, OptionLeg, TradeSimulation } from "@/types/domain";
 import { allocateMoney } from "./spreadCashflows";
 import { classifyVerticalSpreadLegs, type VerticalSpreadType } from "./verticalSpread";
+import type { SaxoHistoryDiscoveryItem } from "@/features/saxo/saxoAccountSync";
 
 /** Broker identities are internal, never rendered as labels. Different entity
  * kinds are deliberately distinct even when a provider reuses the same ID. */
@@ -30,7 +31,7 @@ export type StrategyAllocation = { strategyId: string; legId: string; eventKey: 
 export type StrategyLedger = { schema: 1; revision: number; fills: StrategyFill[]; allocations: StrategyAllocation[]; commits: string[] };
 export const emptyStrategyLedger = (): StrategyLedger => ({ schema: 1, revision: 0, fills: [], allocations: [], commits: [] });
 export type StrategyCoverage = { source: string; requestedFrom?: string; requestedTo?: string; completedPages: number; asOf: string; status: "complete" | "partial" | "failed" | "pending" };
-export type StrategyCandidate = { id: string; strategyType?: VerticalSpreadType; fills: [StrategyFill, StrategyFill]; contracts: number; grouping: "broker_link" | "user_confirmation"; coverage: StrategyCoverage[]; requestRevision: number };
+export type StrategyCandidate = { id: string; strategyType?: VerticalSpreadType; fills: [StrategyFill, StrategyFill]; contracts: number; grouping: "broker_link" | "user_confirmation"; coverage: StrategyCoverage[]; requestRevision: number; historicalClose?: [SaxoHistoryDiscoveryItem, SaxoHistoryDiscoveryItem] };
 export type PreparedStrategyImport = { candidate: StrategyCandidate; ledgerRevision: number; sourceFingerprint: string };
 export function strategyContractState(candidate: StrategyCandidate): "verified" | "unknown" | "incompatible" {
   const [a, b] = candidate.fills.map(fill => fill.contract);
@@ -65,11 +66,22 @@ export function validateStrategyCandidate(candidate: StrategyCandidate, ledger: 
     const used = ledger.allocations.filter(item => item.eventKey === (existing?.key ?? fill.key)).reduce((sum, item) => sum + item.contracts, 0);
     if (used + candidate.contracts > execution.contracts) reasons.push("未割当数量が不足しています");
   }
+  if (candidate.historicalClose) {
+    const closes = candidate.historicalClose;
+    if (closes.length !== 2 || new Set(closes.map(close => close.tradeId)).size !== 2) reasons.push("決済約定の識別情報が不足または重複しています");
+    candidate.fills.forEach((fill, index) => {
+      const close = closes[index], opening = resolveStrategyFillExecution(fill, simulations);
+      if (!close || close.kind !== "trade" || close.openClose !== "close" || !close.tradeId || close.brokerAccountKey !== fill.identity.accountKey || close.uic !== Number(fill.contract.instrument) || close.optionType !== fill.contract.optionType || close.strike !== fill.contract.strike || close.expiry !== fill.contract.expiry || close.buySell === fill.contract.side || (close.buySell !== "buy" && close.buySell !== "sell") || Math.abs(close.quantity ?? 0) !== candidate.contracts || close.currency !== "USD" || close.accountCurrency !== "USD" || close.contractSize !== fill.contract.multiplier || close.contractSizeSource !== "InstrumentDetails.ContractSize" || !close.tradeDate || !close.executionTime || !Number.isFinite(Date.parse(close.executionTime)) || !Number.isFinite(close.price) || close.price! < 0 || !Number.isFinite(close.transactionCost) || close.transactionCost! < 0 || close.transactionCostConflict || close.currencyConflict || close.duplicateResolution || !opening) reasons.push("決済約定の口座・脚・価格・数量・費用を確認できません");
+      if (close?.tradeId && simulations.some(simulation => (simulation.optionCloseExecutions ?? []).some(execution => execution.sourceTradeId === close.tradeId))) reasons.push("この決済約定は既に保存されています");
+      if (!close?.openingPositionId || !close.closingPositionId || close.openingTradeDate !== opening?.tradeDate || close.openingPrice !== opening?.fillPriceUSD || close.closingTradeDate !== close.tradeDate) reasons.push("Saxo閉鎖建玉の開始・決済証拠と一致しません");
+    });
+  }
   return [...new Set(reasons)];
 }
+const candidateFingerprint = (candidate: StrategyCandidate, simulations: TradeSimulation[]) => JSON.stringify([candidate.fills.map(fill => resolveStrategyFillExecution(fill, simulations)), candidate.historicalClose]);
 export function prepareStrategyImport(candidate: StrategyCandidate, ledger: StrategyLedger, simulations: TradeSimulation[]): PreparedStrategyImport | { reasons: string[] } {
   const reasons = validateStrategyCandidate(candidate, ledger, simulations);
-  return reasons.length ? { reasons } : { candidate, ledgerRevision: ledger.revision, sourceFingerprint: JSON.stringify(candidate.fills.map(fill => resolveStrategyFillExecution(fill, simulations))) };
+  return reasons.length ? { reasons } : { candidate, ledgerRevision: ledger.revision, sourceFingerprint: candidateFingerprint(candidate, simulations) };
 }
 export function commitStrategyImport(prepared: PreparedStrategyImport, ledger: StrategyLedger, simulations: TradeSimulation[], latestRequestRevision: number): { ledger: StrategyLedger; strategyId: string; changed: boolean } | { reasons: string[] } {
   const candidate = prepared.candidate;
@@ -78,7 +90,7 @@ export function commitStrategyImport(prepared: PreparedStrategyImport, ledger: S
     return prior.length === 2 && candidate.fills.every(fill => prior.some(allocation => allocation.eventKey === fill.key && allocation.contracts === candidate.contracts && allocation.revision === fill.revision))
       ? { ledger, strategyId: candidate.id, changed: false } : { reasons: ["戦略参照が競合しています。既存割当は変更しません"] };
   }
-  if (prepared.ledgerRevision !== ledger.revision || candidate.requestRevision !== latestRequestRevision || prepared.sourceFingerprint !== JSON.stringify(candidate.fills.map(fill => resolveStrategyFillExecution(fill, simulations)))) return { reasons: ["取得または保存状態が更新されました。組み合わせを再確認してください"] };
+  if (prepared.ledgerRevision !== ledger.revision || candidate.requestRevision !== latestRequestRevision || prepared.sourceFingerprint !== candidateFingerprint(candidate, simulations)) return { reasons: ["取得または保存状態が更新されました。組み合わせを再確認してください"] };
   const reasons = validateStrategyCandidate(candidate, ledger, simulations);
   if (reasons.length) return { reasons };
   const fills = [...ledger.fills];

@@ -62,6 +62,7 @@ export function AnnualReturnFormula({
       </section>
     );
   }
+  if (premiumDisplay.dte === undefined) return <section className="rounded-lg border border-slate-200 bg-white px-4 py-3 shadow-sm"><h2 className="text-base font-bold text-slate-950">年率: 未計算</h2><p className="mt-1 text-sm leading-6 text-slate-600">建玉開始日または満期日を確認できないため、期間日数・年率は表示しません。</p></section>;
   const usePremiumDisplay = premiumDisplay.basis !== "history";
   const premiumJPY = usePremiumDisplay ? premiumDisplay.premiumJPY : calculateNetInitialPremiumJPY(simulation);
   const premiumUSD = usePremiumDisplay ? premiumDisplay.premiumUSD : calculateNetInitialPremiumUSD(simulation);
@@ -70,7 +71,7 @@ export function AnnualReturnFormula({
   const denominatorJPY = primaryDenominator.amountJPY;
   const denominatorUSD = primaryDenominator.amountUSD ?? 0;
   const isN = simulation.accountEnvironment === "PROD_N_USD_SETTLEMENT";
-  const days = usePremiumDisplay ? premiumDisplay.dte : simulation.dte;
+  const days = premiumDisplay.dte;
   const annualReturnPct =
     usePremiumDisplay && premiumDisplay.annualReturnPct !== undefined
       ? premiumDisplay.annualReturnPct

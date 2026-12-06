@@ -1665,7 +1665,41 @@ export function normalizePosition(raw, accountsByKey, fetchedAt, index) {
 export async function enrichPositionUnderlyingIdentities(positions, clientKey, fetchDetails = getSaxoInstrumentDetails) {
   const optionDetails = new Map();
   const underlyingDetails = new Map();
+  const stockDetails = new Map();
   return Promise.all(positions.map(async (position) => {
+    if (position.kind === "stock") {
+      if (!Number.isFinite(position.uic) || position.uic <= 0 || !position.assetType || !position.accountKey || !clientKey) {
+        return { ...position, stockIdentityStatus: "missing_identity" };
+      }
+      const key = JSON.stringify([clientKey, position.accountKey, position.uic, position.assetType]);
+      if (!stockDetails.has(key)) stockDetails.set(key, fetchDetails({ uic: position.uic, assetType: position.assetType, accountKey: position.accountKey, clientKey }));
+      try {
+        const details = await stockDetails.get(key);
+        const returnedUic = details?.Uic ?? details?.UIC;
+        const returnedAsset = typeof details?.AssetType === "string" ? details.AssetType : undefined;
+        const symbol = normalizeUnderlyingSymbol(typeof details?.Symbol === "string" ? details.Symbol : undefined);
+        const currency = typeof details?.CurrencyCode === "string" ? details.CurrencyCode : undefined;
+        const conflict = (returnedUic !== undefined && returnedUic !== position.uic)
+          || (returnedAsset && returnedAsset.toLowerCase() !== position.assetType.toLowerCase())
+          || (position.symbol && symbol && normalizeUnderlyingSymbol(position.symbol) !== symbol)
+          || (position.currency && currency && position.currency !== currency);
+        if (conflict) return { ...position, stockIdentityStatus: "conflict" };
+        if (!symbol) return { ...position, stockIdentityStatus: "missing_symbol" };
+        return {
+          ...position, symbol: position.symbol ?? symbol,
+          underlyingName: position.underlyingName ?? (typeof details?.Description === "string" ? details.Description : undefined),
+          currency: position.currency ?? currency,
+          currencySourceField: position.currencySourceField ?? (currency ? "InstrumentDetails.CurrencyCode" : undefined),
+          symbolSourceField: position.symbol ? "position" : "InstrumentDetails.Symbol",
+          stockIdentityStatus: "verified",
+          stockIdentityFetchedAt: new Date().toISOString(),
+          missingFields: (position.missingFields ?? []).filter(field => field === "symbol" ? false : field === "currency" ? !(position.currency ?? currency) : true),
+        };
+      } catch (error) {
+        if (error?.code === "authentication_context_changed") throw error;
+        return { ...position, stockIdentityStatus: "unavailable", stockIdentityErrorStatus: Number.isInteger(error?.status) ? error.status : undefined };
+      }
+    }
     if (position.kind !== "option" || !Number.isFinite(position.uic) || !position.assetType) return position;
     const optionKey = `${position.uic}:${position.assetType}:${position.accountKey}`;
     let optionDetail = optionDetails.get(optionKey);
@@ -1940,6 +1974,14 @@ export function normalizeHistoryItem(raw, kind, index, context = {}) {
     expiry: normalizeSaxoDate(firstString(raw, ["ExpiryDate", "Expiry", "ExpirationDate", "MaturityDate"])) ?? inferredContract?.expiry,
     instrumentCode: firstString(raw, ["InstrumentCode", "Symbol", "DisplayAndFormat.Symbol", "InstrumentSymbol"]),
     uic: firstNumber(raw, ["Uic", "UIC"]),
+    contractSize: typeof context.instrumentDetails?.ContractSize === "number" && Number.isInteger(context.instrumentDetails.ContractSize) && context.instrumentDetails.ContractSize > 0 ? context.instrumentDetails.ContractSize : undefined,
+    contractSizeSource: typeof context.instrumentDetails?.ContractSize === "number" && Number.isInteger(context.instrumentDetails.ContractSize) && context.instrumentDetails.ContractSize > 0 ? "InstrumentDetails.ContractSize" : undefined,
+    executionTime: firstString(raw, ["TradeExecutionTime", "ExecutionTime", "ActivityTime"]),
+    openingTradeDate: normalizeSaxoDate(firstString(raw, ["TradeDateOpen"])),
+    openingPrice: firstNumber(raw, ["OpenPrice"]),
+    closingTradeDate: normalizeSaxoDate(firstString(raw, ["TradeDateClose"])),
+    openingPositionId: firstString(raw, ["OpenPositionId"]),
+    closingPositionId: firstString(raw, ["ClosePositionId"]),
     quantity: firstNumber(raw, kind === "order_activity" ? ["FilledAmount", "FillAmount", "Amount", "Quantity"] : ["AmountClose", "Amount", "Quantity"]),
     buySell: inferBuySell(raw, kind),
     openClose: inferOpenClose(raw),

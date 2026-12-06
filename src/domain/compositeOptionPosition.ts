@@ -88,6 +88,7 @@ export function getCompositeOptionLifecycle(simulation: TradeSimulation): Compos
   const putEntryContracts = confirmedContracts(simulation, validation.putLeg.id, "entry");
   const callCloseContracts = confirmedContracts(simulation, validation.callLeg.id, "close");
   const putCloseContracts = confirmedContracts(simulation, validation.putLeg.id, "close");
+  if (simulation.strategyType === "synthetic_forward" && simulation.status === "open" && simulation.saxoSyntheticImport?.accountingStatus === "unmatched") return { state: "open", label: "保存済み・開始実績未照合", callEntryContracts: 0, putEntryContracts: 0, callCloseContracts, putCloseContracts, entryComplete: false, closeComplete: false };
   const entryComplete = callEntryContracts >= validation.callLeg.quantity && putEntryContracts >= validation.putLeg.quantity;
   const closeComplete = entryComplete && callCloseContracts >= validation.callLeg.quantity && putCloseContracts >= validation.putLeg.quantity;
   const hasPartialClose = callCloseContracts > 0 || putCloseContracts > 0;
@@ -217,20 +218,24 @@ export function finalizeSyntheticForwardParent(simulation: TradeSimulation): Tra
 
 /** A saved synthetic forward has complete parent facts as well as both confirmed entry legs. */
 export function isSyntheticForwardEntrySaved(simulation: TradeSimulation): boolean {
+  if (simulation.saxoSyntheticImport?.accountingStatus === "unmatched") return false;
   return simulation.strategyType === "synthetic_forward" && simulation.status === "open" && getSyntheticForwardParentFinalization(simulation)?.complete === true;
 }
 
 export function shouldIncludeCompositeCloseResultsInPerformance(simulation: TradeSimulation): boolean {
+  if (simulation.saxoSyntheticImport?.accountingStatus === "unmatched") return false;
   return !isCompositeOptionStrategy(simulation) || (simulation.optionCloseExecutions ?? []).some((execution) => execution.confirmed);
 }
 
 export function getCompositeNetEntryPremiumUSD(simulation: TradeSimulation): number | undefined {
+  if (simulation.saxoSyntheticImport?.accountingStatus === "unmatched") return undefined;
   const validation = validateCompositeOptionPosition(simulation);
   if (!isCompositeOptionStrategy(simulation) || !validation.callLeg || !validation.putLeg) return undefined;
   return (validation.putLeg.premiumUSD - validation.callLeg.premiumUSD) * CONTRACT_SIZE * validation.callLeg.quantity;
 }
 
 export function getSyntheticForwardTicketNetPremiumUSD(simulation: TradeSimulation): number | undefined {
+  if (simulation.saxoSyntheticImport?.accountingStatus === "unmatched") return undefined;
   if (simulation.strategyType !== "synthetic_forward") return undefined;
   const ticket = simulation.syntheticForwardTicket;
   const price = ticket?.netFillPriceUSD ?? ticket?.netOrderPriceUSD;

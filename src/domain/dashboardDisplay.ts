@@ -13,6 +13,7 @@ import {
   calculateTotalPremiumReceivedUSD,
 } from "./calculations";
 import { calculateDenominators, getPrimaryDenominator } from "./denominators";
+import { isValidCalendarDate, resolveSyntheticPositionDates } from "./syntheticPositionDates";
 
 const HISTORY_STATUSES = new Set(["closed", "assigned", "expired"]);
 
@@ -37,7 +38,7 @@ export type DashboardPremiumDisplay = {
   annualReturnLabel?: string;
   hasPremiumInput: boolean;
   effectiveFxRateJPY: number | null;
-  dte: number;
+  dte?: number;
   premiumJPY: number;
   premiumUSD: number;
   annualReturnPct?: number;
@@ -101,14 +102,19 @@ function getFxRateOrZero(simulation: TradeSimulation): number {
   return getEffectiveFxRateJPY(simulation) ?? 0;
 }
 
-function getDisplayDte(simulation: TradeSimulation): number {
+function getDisplayDte(simulation: TradeSimulation): number | undefined {
+  if (simulation.strategyType === "synthetic_forward") {
+    const dates = resolveSyntheticPositionDates(simulation);
+    return dates.status === "ready" ? dates.dte : undefined;
+  }
   const confirmedEntryDate = (simulation.optionEntryExecutions ?? [])
-    .filter((execution) => execution.confirmed && execution.tradeDate)
+    .filter((execution) => execution.confirmed && isValidCalendarDate(execution.tradeDate))
     .map((execution) => execution.tradeDate)
     .sort()[0];
-  const calculatedDte = calculateDte(confirmedEntryDate ?? simulation.entryDate, simulation.expiryDate);
-  if (Number.isFinite(calculatedDte) && calculatedDte > 0) return calculatedDte;
-  return Math.max(0, simulation.dte);
+  const entryDate = confirmedEntryDate ?? (isValidCalendarDate(simulation.entryDate) ? simulation.entryDate : undefined);
+  const calculatedDte = entryDate && isValidCalendarDate(simulation.expiryDate) ? calculateDte(entryDate, simulation.expiryDate) : undefined;
+  if (calculatedDte !== undefined && Number.isFinite(calculatedDte) && calculatedDte > 0) return calculatedDte;
+  return Number.isFinite(simulation.dte) && simulation.dte > 0 ? simulation.dte : undefined;
 }
 
 function hasConfirmedEntryExecution(simulation: TradeSimulation): boolean {
@@ -301,7 +307,7 @@ function calculateCoveredCallAssignmentEstimate(params: {
   premiumUSD: number;
   netAfterFeesUSD: number;
   denominatorUSD?: number;
-  dte: number;
+  dte?: number;
 }): CoveredCallAssignmentEstimate | undefined {
   const callLeg = params.simulation.optionLegs.find((leg) => leg.type === "call" && leg.side === "sell");
   const stockPosition = params.simulation.stockPosition;
@@ -322,7 +328,7 @@ function calculateCoveredCallAssignmentEstimate(params: {
     totalWithPremiumUSD,
     totalAfterFeesUSD,
     annualReturnPct:
-      params.denominatorUSD && params.denominatorUSD > 0
+      params.dte !== undefined && params.denominatorUSD && params.denominatorUSD > 0
         ? calculateAnnualReturnPercentByCurrency({
             netProfit: totalWithPremiumUSD,
             denominator: params.denominatorUSD,
@@ -330,7 +336,7 @@ function calculateCoveredCallAssignmentEstimate(params: {
           })
         : undefined,
     netAnnualReturnPct:
-      params.denominatorUSD && params.denominatorUSD > 0
+      params.dte !== undefined && params.denominatorUSD && params.denominatorUSD > 0
         ? calculateAnnualReturnPercentByCurrency({
             netProfit: totalAfterFeesUSD,
             denominator: params.denominatorUSD,
@@ -410,19 +416,19 @@ function calculatePlannedPremiumDisplay(
     annualReturnPct: longOptionOrderDisplay || isSyntheticForward
       ? undefined
       : simulation.accountEnvironment === "PROD_N_USD_SETTLEMENT"
-        ? denominatorUSD && denominatorUSD > 0
+        ? dte !== undefined && denominatorUSD && denominatorUSD > 0
           ? calculateAnnualReturnPercentByCurrency({ netProfit: premiumUSD, denominator: denominatorUSD, dte })
           : undefined
-        : denominatorJPY && denominatorJPY > 0
+        : dte !== undefined && denominatorJPY && denominatorJPY > 0
           ? calculateAnnualReturnPercentByCurrency({ netProfit: premiumJPY, denominator: denominatorJPY, dte })
           : undefined,
     netAnnualReturnPct: longOptionOrderDisplay || isSyntheticForward
       ? undefined
       : simulation.accountEnvironment === "PROD_N_USD_SETTLEMENT"
-        ? denominatorUSD && denominatorUSD > 0
+        ? dte !== undefined && denominatorUSD && denominatorUSD > 0
           ? calculateAnnualReturnPercentByCurrency({ netProfit: netAfterFeesUSD, denominator: denominatorUSD, dte })
           : undefined
-        : denominatorJPY && denominatorJPY > 0
+        : dte !== undefined && denominatorJPY && denominatorJPY > 0
           ? calculateAnnualReturnPercentByCurrency({ netProfit: netAfterFeesJPY, denominator: denominatorJPY, dte })
           : undefined,
     netAfterFeesJPY,
@@ -439,6 +445,7 @@ function calculatePlannedPremiumDisplay(
 }
 
 export function calculateDashboardPremiumDisplay(simulation: TradeSimulation): DashboardPremiumDisplay {
+  if (simulation.saxoSyntheticImport?.accountingStatus === "unmatched") return { basis: "open_unconfirmed", label: "開始実績未照合", premiumDirection: "paid", primaryAmountLabel: "開始実績", denominatorLabel: "未照合", hasPremiumInput: false, effectiveFxRateJPY: null, dte: getDisplayDte(simulation), premiumJPY: Number.NaN, premiumUSD: Number.NaN };
   if (HISTORY_STATUSES.has(simulation.status)) {
     const premiumJPY = calculateNetInitialPremiumJPY(simulation);
     const premiumUSD =
@@ -484,7 +491,7 @@ export function calculateDashboardPremiumDisplay(simulation: TradeSimulation): D
   const longOptionOrderDisplay = calculateLongOptionOrderDisplay({ simulation, feeUSD, feeJPY });
   const isSyntheticForward = simulation.strategyType === "synthetic_forward";
   const annualReturnPct =
-    !longOptionOrderDisplay && !isSyntheticForward && simulation.accountEnvironment === "PROD_N_USD_SETTLEMENT" && denominatorUSD && denominatorUSD > 0
+    dte !== undefined && !longOptionOrderDisplay && !isSyntheticForward && simulation.accountEnvironment === "PROD_N_USD_SETTLEMENT" && denominatorUSD && denominatorUSD > 0
       ? calculateAnnualReturnPercentByCurrency({ netProfit: premiumUSD, denominator: denominatorUSD, dte })
       : undefined;
   return {

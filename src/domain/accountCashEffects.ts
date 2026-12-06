@@ -65,14 +65,15 @@ function getExecutionCashAmount(simulation: TradeSimulation, execution: OptionCl
   }
 
   if (isN) {
-    const closePriceUSD = execution.closePriceUSD ?? 0;
-    const contracts = execution.contracts ?? 0;
-    if (closePriceUSD <= 0 || contracts <= 0) {
-      return { currency: "USD", missingReason: "N口座の現金反映には約定価格USDと数量が必要です。" };
-    }
-    const closeCostUSD = closePriceUSD * 100 * contracts;
-    const commissionUSD = Math.abs(execution.commissionUSD ?? 0);
-    return { amount: -(closeCostUSD + commissionUSD), currency: "USD" };
+    const legs = simulation.optionLegs.filter(leg => leg.id === execution.legId);
+    if (legs.length !== 1 || !["buy", "sell"].includes(legs[0].side)) return { currency: "USD", missingReason: "対象脚と売買方向を一意に確認できません。" };
+    const price = execution.closePriceUSD, quantity = execution.contracts, multiplier = legs[0].contractSize, fee = execution.commissionUSD;
+    if (price === undefined || !Number.isFinite(price) || price < 0) return { currency: "USD", missingReason: "決済価格USDが未確認です。" };
+    if (quantity === undefined || !Number.isInteger(quantity) || quantity <= 0) return { currency: "USD", missingReason: "決済数量が未確認です。" };
+    if (multiplier === undefined || !Number.isInteger(multiplier) || multiplier <= 0) return { currency: "USD", missingReason: "契約倍率が未確認です。" };
+    if (fee === undefined || !Number.isFinite(fee)) return { currency: "USD", missingReason: "決済手数料USDが未確認です。" };
+    const gross = price * multiplier * quantity;
+    return { amount: legs[0].side === "buy" ? gross - Math.abs(fee) : -(gross + Math.abs(fee)), currency: "USD" };
   }
 
   if (execution.brokerBookedAmountJPY === undefined || Number.isNaN(execution.brokerBookedAmountJPY)) {
@@ -99,7 +100,8 @@ export function calculatePendingAccountCashEffects(
       const coverage = getSaxoCashCoverage(accountInputs[accountCode], execution.closeDate);
       if (coverage === "saxo_covered") return [];
 
-      const leg = simulation.optionLegs.find((item) => item.id === execution.legId);
+      const matches = simulation.optionLegs.filter((item) => item.id === execution.legId);
+      const leg = matches.length === 1 ? matches[0] : undefined;
       const result = results.find((item) => item.execution.id === execution.id);
       const cashEffect = getExecutionCashAmount(simulation, execution);
       if (cashEffect.amount === 0 && !cashEffect.missingReason) return [];
@@ -112,7 +114,7 @@ export function calculatePendingAccountCashEffects(
             : "Saxoの記帳額JPYを現金残高へ反映します。実現損益JPYではありません。"
           : cashEffect.missingReason
             ? "N口座の現金残高へ反映するための決済情報が不足しています。"
-            : "N口座の買戻しコストとUSD手数料をUSD現金残高へ反映します。";
+            : leg?.side === "buy" ? "売却代金からUSD手数料を差し引いた額をUSD現金残高へ反映します。" : "N口座の買戻しコストとUSD手数料をUSD現金残高へ反映します。";
 
       return [
         {

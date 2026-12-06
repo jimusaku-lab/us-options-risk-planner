@@ -73,6 +73,34 @@ function createClosedPutSimulation(overrides?: Partial<TradeSimulation>): TradeS
 }
 
 describe("account cash effects", () => {
+  it("uses the explicit multiplier and reverses the cash direction for a long sale", () => {
+    const base = createClosedPutSimulation({ accountCode: "N", accountEnvironment: "PROD_N_USD_SETTLEMENT", accountCurrency: "USD", ticker: "TEST" });
+    const leg = { ...base.optionLegs[0], contractSize: 50 };
+    const close = { ...base.optionCloseExecutions![0], settlementCurrency: "USD" as const, closePriceUSD: 2, contracts: 1, commissionUSD: 3 };
+    const snapshot = JSON.stringify(base);
+    const long = { ...base, optionLegs: [{ ...leg, side: "buy" as const }], optionCloseExecutions: [close] };
+    const short = { ...base, optionLegs: [{ ...leg, side: "sell" as const }], optionCloseExecutions: [close] };
+    expect(calculatePendingAccountCashEffects([long], baseAccountInputs)[0]).toMatchObject({ amount: 97, canApply: true, detail: expect.stringContaining("売却代金") });
+    expect(calculatePendingAccountCashEffects([short], baseAccountInputs)[0]).toMatchObject({ amount: -103, canApply: true, detail: expect.stringContaining("買戻し") });
+    expect(JSON.stringify(base)).toBe(snapshot);
+    expect(calculatePendingAccountCashEffects([{ ...long, optionLegs: [{ ...leg, side: "buy", contractSize: 100 }] }], baseAccountInputs)[0].amount).toBe(197);
+  });
+  it("blocks missing, duplicate or invalid leg, price, quantity, multiplier and fee without guessing", () => {
+    const base = createClosedPutSimulation({ accountCode: "N", accountEnvironment: "PROD_N_USD_SETTLEMENT", accountCurrency: "USD", ticker: "TEST" });
+    const leg = { ...base.optionLegs[0], contractSize: 100 };
+    const close = { ...base.optionCloseExecutions![0], settlementCurrency: "USD" as const, closePriceUSD: 2, contracts: 1, commissionUSD: 3 };
+    const variants = [
+      { ...base, optionLegs: [], optionCloseExecutions: [close] },
+      { ...base, optionLegs: [leg, leg], optionCloseExecutions: [close] },
+      { ...base, optionLegs: [{ ...leg, contractSize: undefined }], optionCloseExecutions: [close] },
+      { ...base, optionLegs: [{ ...leg, contractSize: 0 }], optionCloseExecutions: [close] },
+      { ...base, optionLegs: [leg], optionCloseExecutions: [{ ...close, closePriceUSD: Number.NaN }] },
+      { ...base, optionLegs: [leg], optionCloseExecutions: [{ ...close, contracts: 0 }] },
+      { ...base, optionLegs: [leg], optionCloseExecutions: [{ ...close, commissionUSD: undefined }] },
+      { ...base, optionLegs: [leg], optionCloseExecutions: [{ ...close, commissionUSD: Number.NaN }] },
+    ];
+    for (const variant of variants) expect(calculatePendingAccountCashEffects([variant], baseAccountInputs)[0]).toMatchObject({ amount: undefined, canApply: false, missingReason: expect.any(String) });
+  });
   it("suppresses a close after a later same-account Saxo cash snapshot without changing performance", () => {
     const simulation = createClosedPutSimulation();
     const withLaterSaxoCash = { ...baseAccountInputs, P: { ...baseAccountInputs.P, saxoSyncHistory: [{ id: "anonymous-next-day", source: "saxo_api" as const, accountKey: "anonymous", fetchedAt: "2026-06-03T01:00:00.000Z", appliedAt: "2026-06-03T01:00:00.000Z", appliedFields: ["cashBalance"] }] } };

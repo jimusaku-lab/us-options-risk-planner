@@ -18,6 +18,7 @@ function annualizeFromCapitalDays(profitJPY: number, capitalDaysJPY: number): nu
 }
 
 export function calculateTaxBucketSummary(simulations: TradeSimulation[]): TaxBucketSummary {
+  simulations = simulations.filter(simulation => simulation.saxoSyntheticImport?.accountingStatus !== "unmatched");
   return simulations
     .reduce<TaxBucketSummary>(
       (summary, simulation) => {

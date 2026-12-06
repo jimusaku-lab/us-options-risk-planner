@@ -33,7 +33,7 @@ import { createJournalForSimulation } from "@/domain/entryRationaleJournal";
 import { getStatusLabel } from "@/domain/strategyLabels";
 import { EntryRationaleJournalPanel } from "@/components/journal/EntryRationaleJournalPanel";
 import { NumberInput } from "@/components/ui/NumberInput";
-import { findOrderCandidatesForLeg, isSaxoHistoryMatchingOptionLeg, parseSaxoOptionContract, resolveSaxoHistoryOptionLegMatch, type SaxoApiOrderSnapshot, type SaxoHistoryDiscoveryItem } from "@/features/saxo/saxoAccountSync";
+import { findOrderCandidatesForLeg, findSaxoAssignmentStockAcquisitionItem, getSaxoHistoryCandidateKeys, isSaxoHistoryMatchingOptionLeg, parseSaxoOptionContract, resolveSaxoHistoryOptionLegMatch, type SaxoApiOrderSnapshot, type SaxoHistoryDiscoveryItem } from "@/features/saxo/saxoAccountSync";
 import { formatLocalDate } from "@/lib/date";
 import { formatJPY, formatPct, formatUSD } from "@/lib/format";
 import { fetchStooqQuote, fetchUsdJpyRate, normalizeTicker } from "@/lib/marketData";
@@ -45,6 +45,7 @@ type SimulationEditorProps = {
   canUseExternalQuotes: boolean;
   externalQuoteModeLabel: string;
   onChange: (simulation: TradeSimulation) => void;
+  onConfirmSaxoAcquisition?: (expected: TradeSimulation, next: TradeSimulation) => { ok: boolean; reason?: string };
   saxoHistoryCandidates?: SaxoHistoryDiscoveryItem[];
   saxoOrders?: SaxoApiOrderSnapshot[];
   onDiscardDraft?: (simulationId: string) => void;
@@ -70,7 +71,8 @@ function formatAcquisitionTimestamp(value: string): string {
   return `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}:${parts.second} JST`;
 }
 
-export function SimulationEditor({ simulation, workspace, standardNOptionCommissionUSD = DEFAULT_N_OPTION_STANDARD_COMMISSION_USD, canUseExternalQuotes, externalQuoteModeLabel, onChange, saxoHistoryCandidates = [], saxoOrders = [], onDiscardDraft, onCloseDecisionAction, onCloseEditor, onOpenDashboard, onStockAcquisitionCompleteClose, onOpenPerformance, onReturnToSaxoHistory, onRecreateSaxoHistoryCandidate, stockTransfer, focusRequest }: SimulationEditorProps) {
+export function SimulationEditor({ simulation, workspace, standardNOptionCommissionUSD = DEFAULT_N_OPTION_STANDARD_COMMISSION_USD, canUseExternalQuotes, externalQuoteModeLabel, onChange, onConfirmSaxoAcquisition, saxoHistoryCandidates = [], saxoOrders = [], onDiscardDraft, onCloseDecisionAction, onCloseEditor, onOpenDashboard, onStockAcquisitionCompleteClose, onOpenPerformance, onReturnToSaxoHistory, onRecreateSaxoHistoryCandidate, stockTransfer, focusRequest }: SimulationEditorProps) {
+  const [saxoAcquisitionSaveError, setSaxoAcquisitionSaveError] = useState("");
   const [quoteStatus, setQuoteStatus] = useState<string>("");
   const [workflowNotice, setWorkflowNotice] = useState<{ message: string; actionLabel: string; anchorId: string } | null>(null);
   const [highlightedAnchorId, setHighlightedAnchorId] = useState<string | null>(null);
@@ -119,6 +121,11 @@ export function SimulationEditor({ simulation, workspace, standardNOptionCommiss
     memo: "",
   };
   const stockAcquisition = simulation.stockAcquisition ?? defaultStockAcquisition;
+  const isPendingSaxoAcquisition = stockAcquisition.source === "saxo_history" && stockAcquisition.confirmationStatus === "pending";
+  const optionEvidence = saxoHistoryCandidates.filter(item => getSaxoHistoryCandidateKeys(item).includes(stockAcquisition.sourceCandidateId ?? "") && simulation.optionLegs.some(leg => isSaxoHistoryMatchingOptionLeg(simulation, leg, item, "assignment")));
+  const directStockEvidence = optionEvidence.length === 1 ? findSaxoAssignmentStockAcquisitionItem(optionEvidence[0], saxoHistoryCandidates) : undefined;
+  const directEvidenceMatches = directStockEvidence && getSaxoHistoryCandidateKeys(directStockEvidence).includes(stockAcquisition.sourceStockCandidateId ?? "") && Math.abs(directStockEvidence.quantity ?? NaN) === stockAcquisition.shares && directStockEvidence.price === stockAcquisition.priceUSD && directStockEvidence.tradeDate === stockAcquisition.acquisitionDate;
+  const hasValidSaxoAcquisition = isPendingSaxoAcquisition && stockAcquisition.enabled && Number.isFinite(stockAcquisition.shares) && stockAcquisition.shares > 0 && Number.isFinite(stockAcquisition.priceUSD) && stockAcquisition.priceUSD > 0 && stockAcquisition.accountEnvironment === simulation.accountEnvironment && Boolean(directEvidenceMatches) && (!simulation.stockPosition || (simulation.status === "assigned" && simulation.stockPosition.shares === stockAcquisition.shares && simulation.stockPosition.averageCostUSD === stockAcquisition.priceUSD));
   const stockAcquisitionComplete =
     simulation.status === "assigned" &&
     stockAcquisition.enabled &&
@@ -172,10 +179,20 @@ export function SimulationEditor({ simulation, workspace, standardNOptionCommiss
     });
   };
   const closeAfterStockAcquisitionReview = () => {
-    if (stockAcquisitionComplete && stockAcquisition.confirmationStatus !== "confirmed") {
+    if (!isPendingSaxoAcquisition && stockAcquisitionComplete && stockAcquisition.confirmationStatus !== "confirmed") {
       updateStockAcquisition({ confirmationStatus: "confirmed" });
     }
     (stockAcquisitionComplete ? onStockAcquisitionCompleteClose ?? onCloseEditor : onCloseEditor)?.();
+  };
+  const confirmSaxoAcquisition = () => {
+    if (!hasValidSaxoAcquisition) return;
+    const result = onConfirmSaxoAcquisition?.(simulation, {
+      ...simulation,
+      status: "assigned",
+      stockPosition: { ...simulation.stockPosition, shares: stockAcquisition.shares, averageCostUSD: stockAcquisition.priceUSD, denominatorPriceMode: simulation.stockPosition?.denominatorPriceMode ?? "current_price" },
+      stockAcquisition: { ...stockAcquisition, confirmationStatus: "confirmed", historyRelationshipSource: "user_confirmed" },
+    });
+    setSaxoAcquisitionSaveError(result?.ok ? "" : result?.reason ?? "保存できません。確認待ちのままです。");
   };
   const updateStrategy = (strategyType: StrategyType) => {
     const nextNeedsCall = ["covered_call", "covered_call_plus_short_put", "short_strangle", "wheel", "long_call", "bull_call_spread", "bear_call_spread", "synthetic_forward", "combo"].includes(
@@ -2406,7 +2423,15 @@ export function SimulationEditor({ simulation, workspace, standardNOptionCommiss
         </div>
         {stockAcquisition.enabled ? (
           <>
-            {stockAcquisitionComplete ? (
+            {isPendingSaxoAcquisition ? (
+              <div className="mt-3 rounded-md border border-amber-300 bg-amber-50 p-3 text-sm" role="status">
+                Saxo履歴からの確認候補です。銘柄・口座・取得日・株数・単価を確認してください。履歴同士の関連は本人確認が必要です。現金残高と移管は変更しません。
+                {!directEvidenceMatches ? <p>直接の取得履歴を再確認できません。Saxo画面で履歴を再取得してください。保存値は変更しません。</p> : null}
+                <button type="button" disabled={!hasValidSaxoAcquisition} onClick={confirmSaxoAcquisition} className="mt-2 block rounded bg-teal-700 px-3 py-2 font-bold text-white disabled:opacity-50">内容を確認して権利行使・株式取得を正式保存</button>
+                {saxoAcquisitionSaveError ? <p role="alert">{saxoAcquisitionSaveError}</p> : null}
+              </div>
+            ) : null}
+            {stockAcquisitionComplete && !isPendingSaxoAcquisition ? (
               <div className="mt-3 rounded-md border border-emerald-200 bg-emerald-50 p-3 text-sm leading-6 text-emerald-950">
                 <div className="font-bold">現物株取得は反映済みです。</div>
                 <p className="mt-1">
@@ -3538,10 +3563,10 @@ function Select({
   options: Array<[string, string]>;
 }) {
   return (
-    <label className="grid gap-1.5 text-sm font-medium text-slate-700">
+    <label className="grid min-w-0 gap-1.5 text-sm font-medium text-slate-700">
       <span>{label}</span>
       <select
-        className="rounded-md border border-slate-300 bg-white px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-teal-600"
+        className="w-full min-w-0 max-w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-teal-600"
         value={value}
         onChange={(event: ChangeEvent<HTMLSelectElement>) => onChange(event.target.value)}
       >

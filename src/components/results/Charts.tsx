@@ -24,10 +24,12 @@ export function PayoffChart({
   points: PayoffPoint[];
   title?: string;
 }) {
+  const [displayMode, setDisplayMode] = useState<PayoffDisplayMode>("practical");
+  const hasOpeningPremiums = simulation.optionLegs.every((leg) => typeof leg.premiumUSD === "number" && Number.isFinite(leg.premiumUSD));
+  if (!hasOpeningPremiums) return <section className="rounded-lg border border-slate-200 bg-white p-4 shadow-sm"><h2 className="text-lg font-bold text-slate-950">{title}</h2><p className="mt-2 text-sm text-slate-600">建玉開始実績が未照合のため、満期損益・損益分岐点は計算していません。</p></section>;
   const isCoveredCall = simulation.strategyType === "covered_call";
   const isShortPut = simulation.strategyType === "short_put" && simulation.optionLegs.some((leg) => leg.type === "put" && leg.side === "sell");
   const supportsDisplayModes = isCoveredCall || isShortPut;
-  const [displayMode, setDisplayMode] = useState<PayoffDisplayMode>("practical");
   const summary = calculatePayoffSummary(simulation, supportsDisplayModes ? displayMode : "theoretical");
   const chartPoints = supportsDisplayModes ? calculatePayoffSeries(simulation, displayMode) : points;
   const calls = simulation.optionLegs.filter((leg) => leg.type === "call");

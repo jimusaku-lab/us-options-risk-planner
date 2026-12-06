@@ -33,6 +33,12 @@ function createLongOptionSimulation(type: "call" | "put"): TradeSimulation {
 }
 
 describe("payoff", () => {
+  it("does not calculate a payoff after reloading a position-only synthetic with unknown opening premiums", () => {
+    const simulation: TradeSimulation = { ...createLongOptionSimulation("call"), ticker: "TEST", strategyType: "synthetic_forward", saxoSyntheticImport: { source: "Saxo.PositionView", accountingStatus: "unmatched", positionAsOf: "2026-12-01T00:00:00Z" }, optionLegs: [{ ...createLongOptionSimulation("call").optionLegs[0], id: "c", premiumUSD: undefined as unknown as number }, { id: "p", type: "put", side: "sell", strikeUSD: 200, premiumUSD: undefined as unknown as number, quantity: 1, expiryDate: "2027-02-19" }] };
+    const restored = JSON.parse(JSON.stringify(simulation)) as TradeSimulation;
+    expect(calculatePayoffSeries(restored)).toEqual([]);
+    expect(calculatePayoffSummary(restored)).toMatchObject({ breakevens: [], maxLossLabel: "未確認", maxProfitLabel: "未確認", formulas: [] });
+  });
   it("calculates long call breakeven and maximum loss from paid premium", () => {
     const summary = calculatePayoffSummary(createLongOptionSimulation("call"));
 

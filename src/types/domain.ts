@@ -405,6 +405,7 @@ export type StockAcquisition = {
   sourceCandidateId?: string;
   sourceTradeId?: string;
   sourceStockCandidateId?: string;
+  historyRelationshipSource?: "user_confirmed";
   confirmationStatus?: "pending" | "confirmed" | "ignored" | "invalid";
   memo?: string;
 };
@@ -625,6 +626,8 @@ export type TradeSimulation = {
   referenceFxRateJPY?: number;
   brokerSettlement?: BrokerSettlement;
   syntheticForwardTicket?: SyntheticForwardTicket;
+  /** A position observation is separate from confirmed opening accounting. */
+  saxoSyntheticImport?: { source: "Saxo.PositionView"; positionAsOf: string; accountingStatus: "unmatched" | "matched" | "conflict"; reason?: string };
   bearPutSpreadLinkage?: BearPutSpreadLinkage;
   stockPosition: StockPosition | null;
   optionLegs: OptionLeg[];

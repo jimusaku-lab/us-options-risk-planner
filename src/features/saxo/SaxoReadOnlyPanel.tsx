@@ -1,5 +1,8 @@
 import { forwardRef, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { getStrategyLabel } from "@/domain/strategyLabels";
+import { isPendingSaxoStockAcquisition } from "@/domain/saxoAssignmentState";
+import { stockObservationIdentity } from "@/domain/holdingsProjection";
+import { reconcileClosedSpreadCandidates } from "./closedSpreadImport";
 import { isManagedTwoLegStrategy } from "@/domain/verticalSpread";
 import { SpreadStrategyCandidates } from "./SpreadStrategyCandidates";
 import { SaxoCallbackUriSetup } from "./saxoCallbackUri";
@@ -34,6 +37,7 @@ import {
   getSaxoExitOrderReviews,
   findSaxoSyntheticForwardSimulationForPair,
   resolveSaxoSyntheticForwardFillEvidence,
+  hasReviewedSyntheticAccountingEvidence,
   findSaxoSyntheticForwardPairing,
   findSaxoAssignmentStockAcquisitionItem,
   getSaxoHistoryCandidateKeys,
@@ -75,7 +79,7 @@ import {
 } from "@/features/saxo/saxoAccountSync";
 import type { AccountInputs, WorkspaceMode } from "@/store/useOptionsStore";
 import { summarizeSaxoHistoryCompletion } from "@/features/saxo/saxoHistoryCompletion";
-import { isSyntheticForwardEntrySaved, shouldRecoverSaxoSyntheticForwardEntryConfirmation } from "@/domain/compositeOptionPosition";
+import { isSyntheticForwardEntrySaved } from "@/domain/compositeOptionPosition";
 import { needsOptionEntryConfirmation } from "@/domain/optionEntryExecutions";
 import {
   describeStockSettlementPendingReason,
@@ -159,6 +163,7 @@ export function SaxoReadOnlyPanel({
   onApplyAccountState,
   onOrdersChange,
   onPositionsChange,
+  onHoldingObservationChange,
   onHistoryCandidatesChange,
   onHistoryFetchStateChange,
   onCreateHistoryDraft,
@@ -168,7 +173,6 @@ export function SaxoReadOnlyPanel({
   strategyLedger,
   onCommitSpread,
   onCreateSyntheticForwardDraft,
-  onRecoverSyntheticForwardDraft,
   onLinkPositionToExisting,
   onCreateStockTransferFromPosition,
   stockTransfers = [],
@@ -177,6 +181,7 @@ export function SaxoReadOnlyPanel({
   onOpenHistoryTarget,
   onShowEndedHistory,
   onOpenWheelManagement,
+  onOpenStockObservation,
   onOpenExitOrderRule,
   onDownloadJson,
   onPendingStateChange,
@@ -196,6 +201,8 @@ export function SaxoReadOnlyPanel({
   onApplyAccountState: (accountCode: SaxoAccountCode, patch: Partial<AccountState>) => void;
   onOrdersChange?: (orders: SaxoApiOrderSnapshot[]) => void;
   onPositionsChange?: (positions: SaxoApiPositionSnapshot[]) => void;
+  onHoldingObservationChange?: (observation: { positions: SaxoApiPositionSnapshot[]; coverage: "complete" | "partial" | "unknown"; connected: boolean }) => void;
+  onOpenStockObservation?: (identity: string) => void;
   onHistoryCandidatesChange?: (items: SaxoHistoryDiscoveryItem[]) => void;
   onHistoryFetchStateChange?: (state: OpeningHistoryFetchState) => void;
   onCreateHistoryDraft?: (item: SaxoHistoryDiscoveryItem) => { simulationId?: string; closeExecutionId?: string; errorMessage?: string; diagnostics?: string; warningMessage?: string } | void;
@@ -203,9 +210,8 @@ export function SaxoReadOnlyPanel({
   onCreatePositionDraft?: (position: SaxoApiPositionSnapshot, historyItems?: SaxoHistoryDiscoveryItem[], historyFetchState?: OpeningHistoryFetchState) => void;
   onConfirmCompositeCorrection?: (candidate: SaxoCompositeCorrectionCandidate) => void;
   strategyLedger?: StrategyLedger;
-  onCommitSpread?: (prepared: PreparedStrategyImport, requestRevision: number) => Promise<{ reasons?: string[] }>;
-  onCreateSyntheticForwardDraft?: (pair: SaxoSyntheticForwardPair, historyItems?: SaxoHistoryDiscoveryItem[], options?: { forceEntryConfirmation?: boolean }) => void;
-  onRecoverSyntheticForwardDraft?: (pair: SaxoSyntheticForwardPair, historyItems?: SaxoHistoryDiscoveryItem[]) => void;
+  onCommitSpread?: (prepared: PreparedStrategyImport, requestRevision: number) => Promise<{ strategyId?: string; reasons?: string[]; displayError?: string }>;
+  onCreateSyntheticForwardDraft?: (pair: SaxoSyntheticForwardPair, historyItems?: SaxoHistoryDiscoveryItem[], options?: { forceEntryConfirmation?: boolean; mode?: "position_only" | "fills" }) => void;
   onLinkPositionToExisting?: (position: SaxoApiPositionSnapshot, simulation: TradeSimulation, historyItems?: SaxoHistoryDiscoveryItem[], historyFetchState?: OpeningHistoryFetchState) => boolean | void;
   onCreateStockTransferFromPosition?: (position: SaxoApiPositionSnapshot, sourceSimulationId?: string) => boolean | void;
   stockTransfers?: StockTransferEvent[];
@@ -241,10 +247,13 @@ export function SaxoReadOnlyPanel({
   const [configStatus, setConfigStatus] = useState<SaxoConfigStatus | null>(null);
   const [accounts, setAccounts] = useState<SaxoApiAccount[]>([]);
   const [snapshots, setSnapshots] = useState<SaxoApiAccountSnapshot[]>([]);
+  const [snapshotsRetrieved, setSnapshotsRetrieved] = useState(false);
   const [positions, setPositions] = useState<SaxoApiPositionSnapshot[]>([]);
   const [positionsFetchedAt, setPositionsFetchedAt] = useState("");
+  const [positionCoverage, setPositionCoverage] = useState<"complete" | "partial" | "unknown">("unknown");
   const [orders, setOrders] = useState<SaxoApiOrderSnapshot[]>([]);
   const [ordersFetchedAt, setOrdersFetchedAt] = useState("");
+  const [orderCoverage, setOrderCoverage] = useState<"complete" | "partial" | "unknown">("unknown");
   const [historyEndpoints, setHistoryEndpoints] = useState<SaxoHistoryDiscoveryEndpoint[]>([]);
   const [historyFetchedAt, setHistoryFetchedAt] = useState("");
   const [historyFetchOutcome, setHistoryFetchOutcome] = useState<"pending" | "ready" | "failed">("pending");
@@ -279,7 +288,9 @@ export function SaxoReadOnlyPanel({
       ? "fetch_failed"
       : "not_fetched";
   const mappingWorkspace = workspace === "demo" ? "demo" : "real";
+  const [viewedStockIdentities, setViewedStockIdentities] = useState<string[]>([]);
   const pendingSummaryRef = useRef<HTMLDivElement | null>(null);
+  const pendingSummaryScrollTimer = useRef<number | undefined>(undefined);
   const mappingRef = useRef<HTMLDivElement | null>(null);
   const snapshotRef = useRef<HTMLDivElement | null>(null);
   const snapshotCardRefs = useRef<Partial<Record<SaxoAccountCode, HTMLDivElement | null>>>({});
@@ -377,6 +388,10 @@ export function SaxoReadOnlyPanel({
   useEffect(() => {
     onPositionsChange?.(mappedPositions);
   }, [mappedPositions, onPositionsChange]);
+  useEffect(() => {
+    const connected = Boolean(status?.connected && !localApiDown && positionsFetchedAt && positionCoverage !== "unknown");
+    onHoldingObservationChange?.({ positions: mappedPositions, coverage: connected ? positionCoverage : "unknown", connected });
+  }, [mappedPositions, positionsFetchedAt, positionCoverage, status?.connected, localApiDown, onHoldingObservationChange]);
 
   const positionRows = useMemo(
     () => reconcileSaxoPositions(simulations, mappedPositions),
@@ -393,7 +408,10 @@ export function SaxoReadOnlyPanel({
     orders: orders.flatMap(order => order.orderId && order.multiLegOrderId && order.multiLegOrderIdSourceField ? [{ accountKey: order.accountKey, orderId: order.orderId, parentOrderId: order.multiLegOrderId, sourceField: order.multiLegOrderIdSourceField }] : []),
     coverage: isLoading ? [] : spreadCoverage,
   }), [status?.environment, spreadRequestRevision, mappedPositions, historyEndpoints, orders, spreadCoverage, isLoading]);
-  const spreadCandidates = useMemo(() => reconcileStrategyCandidates(spreadSnapshot, strategyLedger ?? emptyStrategyLedger(), simulations), [spreadSnapshot, strategyLedger, simulations]);
+  const spreadCandidates = useMemo(() => [
+    ...reconcileStrategyCandidates(spreadSnapshot, strategyLedger ?? emptyStrategyLedger(), simulations),
+    ...reconcileClosedSpreadCandidates({ environment: spreadSnapshot.environment, revision: spreadRequestRevision, endpoints: historyEndpoints, coverage: spreadSnapshot.coverage, simulations, ledger: strategyLedger ?? emptyStrategyLedger() }),
+  ], [spreadSnapshot, spreadRequestRevision, historyEndpoints, strategyLedger, simulations]);
   const spreadIssues = useMemo(() => isLoading ? [] : getSpreadImportIssueGroups(spreadSnapshot, strategyLedger, simulations), [spreadSnapshot, isLoading, strategyLedger, simulations]);
   const spreadPositionIds = useMemo(() => getPotentialSpreadPositionIds(spreadSnapshot), [spreadSnapshot]);
   const effectiveHistoryEndpoints = useMemo(
@@ -509,8 +527,11 @@ export function SaxoReadOnlyPanel({
       spreadCandidates,
       spreadIssues,
       spreadPositionIds,
+      holdingConnected: Boolean(status?.connected && !localApiDown && positionsFetchedAt && positionCoverage !== "unknown"),
+      viewedStockIdentities,
+      fetchState: snapshotsRetrieved && positionCoverage === "complete" && orderCoverage === "complete" && historyFetchOutcome === "ready" && historyEndpoints.length > 0 && historyEndpoints.every(endpoint => endpoint.coverage?.status === "complete") ? "complete" : snapshotsRetrieved || positionsFetchedAt || ordersFetchedAt || historyFetchOutcome !== "pending" ? "partial" : "not_fetched",
     }),
-    [accountInputs, effectiveHistoryEndpoints, historyReflectionStates, mappedOrders, mappedSnapshots, positionRows, simulations, spreadCandidates, spreadIssues, spreadPositionIds, stockTransfers],
+    [accountInputs, effectiveHistoryEndpoints, historyEndpoints, historyReflectionStates, mappedOrders, mappedSnapshots, positionRows, simulations, spreadCandidates, spreadIssues, spreadPositionIds, stockTransfers, status?.connected, localApiDown, positionsFetchedAt, ordersFetchedAt, positionCoverage, orderCoverage, snapshotsRetrieved, historyFetchOutcome, viewedStockIdentities],
   );
 
   useEffect(() => {
@@ -810,10 +831,12 @@ export function SaxoReadOnlyPanel({
       setMessage("ローカルhelperに接続できません。起動状態、このサイトのloopback通信許可を確認してください。");
       return;
     }
+    setSnapshotsRetrieved(false);
     setIsLoading(true);
     try {
       const response = await fetchSaxoAccountsSnapshot();
       setSnapshots(response.accounts);
+      setSnapshotsRetrieved(true);
       setMessage("口座残高・証拠金を取得しました。反映前に差分を確認してください。");
       await refreshStatus();
     } catch (error) {
@@ -830,11 +853,13 @@ export function SaxoReadOnlyPanel({
       setMessage("ローカルhelperに接続できません。起動状態、このサイトのloopback通信許可を確認してください。");
       return;
     }
+    setPositionCoverage("unknown");
     setIsLoading(true);
     try {
       const response = await fetchSaxoPositionsSnapshot();
       setPositions(response.positions.map((position) => ({ ...position, environment: response.environment })));
       setPositionsFetchedAt(response.fetchedAt);
+      setPositionCoverage(response.coverage?.status ?? "partial");
       setMessage(`${response.positions.length}件の現在建玉を取得しました。P/N割当済み口座だけを照合対象にしています。`);
       await refreshStatus();
     } catch (error) {
@@ -851,11 +876,13 @@ export function SaxoReadOnlyPanel({
       setMessage("ローカルhelperに接続できません。起動状態、このサイトのloopback通信許可を確認してください。");
       return;
     }
+    setOrderCoverage("unknown");
     setIsLoading(true);
     try {
       const response = await fetchSaxoOrdersSnapshot();
       setOrders(response.orders.map((order) => ({ ...order, environment: response.environment })));
       setOrdersFetchedAt(response.fetchedAt);
+      setOrderCoverage(response.coverage?.status ?? "partial");
       setMessage(`${response.orders.length}件の未約定注文を取得しました。約定するまでは建玉・決済実績・成績へ正式反映しません。`);
       await refreshStatus();
     } catch (error) {
@@ -898,6 +925,9 @@ export function SaxoReadOnlyPanel({
       setMessage("ローカルhelperに接続できません。起動状態、このサイトのloopback通信許可を確認してください。");
       return;
     }
+    setSnapshotsRetrieved(false);
+    setPositionCoverage("unknown");
+    setOrderCoverage("unknown");
     setIsLoading(true);
     setCurrentPricePreviewMessage("");
     const requestRevision = ++spreadRequest.current;
@@ -915,6 +945,7 @@ export function SaxoReadOnlyPanel({
       try {
         const snapshotResponse = await fetchSaxoAccountsSnapshot();
         setSnapshots(snapshotResponse.accounts);
+        setSnapshotsRetrieved(true);
       } catch (error) {
         failures.push(`残高・証拠金: ${error instanceof Error ? error.message : "失敗"}`);
       }
@@ -924,6 +955,7 @@ export function SaxoReadOnlyPanel({
         coverage.push({ source: "positions", asOf: positionsResponse.fetchedAt, completedPages: positionsResponse.coverage?.completedPages ?? 0, status: positionsResponse.coverage?.status ?? "partial" });
         setPositions(positionsResponse.positions.map((position) => ({ ...position, environment: positionsResponse.environment })));
         setPositionsFetchedAt(positionsResponse.fetchedAt);
+        setPositionCoverage(positionsResponse.coverage?.status ?? "partial");
       } catch (error) {
         failures.push(`建玉: ${error instanceof Error ? error.message : "失敗"}`);
       }
@@ -933,6 +965,7 @@ export function SaxoReadOnlyPanel({
         coverage.push({ source: "orders", asOf: ordersResponse.fetchedAt, completedPages: ordersResponse.coverage?.completedPages ?? 0, status: ordersResponse.coverage?.status ?? "partial" });
         setOrders(ordersResponse.orders.map((order) => ({ ...order, environment: ordersResponse.environment })));
         setOrdersFetchedAt(ordersResponse.fetchedAt);
+        setOrderCoverage(ordersResponse.coverage?.status ?? "partial");
       } catch (error) {
         failures.push(`注文: ${error instanceof Error ? error.message : "失敗"}`);
       }
@@ -961,7 +994,7 @@ export function SaxoReadOnlyPanel({
           ? `まとめて取得は一部失敗しました。${failures.join(" / ")}。成功した取得値は保持しています。`
           : "まとめて取得が完了しました。反映待ちサマリーを確認してください。",
       );
-      window.setTimeout(() => (document.querySelector('[aria-label="スプレッドの組み合わせ確認"]') ?? pendingSummaryRef.current)?.scrollIntoView({ behavior: "smooth", block: "start" }), 50);
+      pendingSummaryScrollTimer.current = window.setTimeout(() => (document.querySelector('[aria-label="スプレッドの組み合わせ確認"]') ?? pendingSummaryRef.current)?.scrollIntoView({ behavior: "smooth", block: "start" }), 50);
     } finally {
       setIsLoading(false);
     }
@@ -1333,6 +1366,16 @@ export function SaxoReadOnlyPanel({
                   showPositionCandidatesFromSummary();
                   return;
                 }
+                if (action.kind === "stock_observation") {
+                  if (pendingSummaryScrollTimer.current !== undefined) window.clearTimeout(pendingSummaryScrollTimer.current);
+                  setViewedStockIdentities(current => current.includes(action.identity) ? current : [...current, action.identity]);
+                  onOpenStockObservation?.(action.identity);
+                  return;
+                }
+                if (action.kind === "fetch") {
+                  void loadAllReadOnlyData();
+                  return;
+                }
                 if (action.kind === "spread") {
                   document.getElementById("saxo-spread-candidates")?.scrollIntoView({ behavior: "smooth", block: "start" });
                   return;
@@ -1498,6 +1541,7 @@ export function SaxoReadOnlyPanel({
               <PositionsPreview
                 rows={positionsFetchedAt ? positionRows : []}
                 positions={mappedPositions}
+                holdingConnected={Boolean(status?.connected && !localApiDown && positionsFetchedAt && positionCoverage !== "unknown")}
                 syntheticForwardPairs={syntheticForwardPairing.pairs}
                 syntheticForwardHolds={syntheticForwardPairing.holds}
                 fetchedAt={positionsFetchedAt}
@@ -1655,16 +1699,13 @@ export function SaxoReadOnlyPanel({
                       : "Saxo建玉から取込下書きを作成しました。正式な建玉保存はまだ行っていません。",
                   );
                 }}
-                onCreateSyntheticForwardDraft={(pair) => {
+                onCreateSyntheticForwardDraft={(pair, options) => {
                   const historyItems = effectiveHistoryItems;
                   const parentOrderId = resolveSaxoSyntheticForwardFillEvidence(pair, historyItems).parentHistory?.orderId;
                   const integrated = findSaxoSyntheticForwardSimulationForPair(pair, simulations, parentOrderId);
                   const recoveryRequired = (draftedPositionIds.includes(pair.callPosition.id) || draftedPositionIds.includes(pair.putPosition.id)) && !integrated;
-                  setDraftedPositionIds((current) => Array.from(new Set([...current, pair.callPosition.id, pair.putPosition.id])));
-                  onCreateSyntheticForwardDraft?.(pair, historyItems, { forceEntryConfirmation: recoveryRequired });
-                  setMessage(recoveryRequired ? "統合下書きを復旧し、該当するSynthetic Forwardの3-Aへ進みます。" : "C買い/P売りを一件のSynthetic Forwardとして開きました。約定済みなら3-Aの約定確認へ進みます。");
+                  onCreateSyntheticForwardDraft?.(pair, historyItems, { forceEntryConfirmation: recoveryRequired, mode: options?.mode });
                 }}
-                onRecoverSyntheticForwardDraft={onRecoverSyntheticForwardDraft}
                 onCreateDraftFromBroken={(position) => {
                   const missingItems = getMissingPositionDraftRequirements(position);
                   if (missingItems.length > 0) {
@@ -1777,6 +1818,7 @@ export function SaxoReadOnlyPanel({
               <div ref={historyRef} />
               <HistoryDiscoveryPreview
                 endpoints={effectiveHistoryEndpoints}
+                workActionCount={reflectionSummary.historyActions.length}
                 fetchedAt={historyFetchedAt}
                 isLoading={isLoading}
                 historyDraft={historyDraft}
@@ -2196,6 +2238,8 @@ type HistorySummaryAction = {
 };
 
 export type ReflectionPendingAction =
+  | { kind: "fetch"; label: string; actionLabel: string }
+  | { kind: "stock_observation"; identity: string; label: string; actionLabel: string }
   | { kind: "account"; accountCode: SaxoAccountCode; target: "mapping" | "snapshot"; label: string; actionLabel: string }
   | { kind: "position"; label: string; actionLabel: string }
   | { kind: "spread"; label: string; actionLabel: string }
@@ -2203,6 +2247,7 @@ export type ReflectionPendingAction =
   | { kind: "history"; action: HistorySummaryAction; label: string; actionLabel: string };
 
 export type ReflectionSummary = {
+  fetchState?: "not_fetched" | "partial" | "complete";
   accountLines: Array<{ key: string; label: string; detail: string; actionable: boolean; actionLabel: string; target: "mapping" | "snapshot" }>;
   positionLine: { detail: string; actionable: boolean; actionLabel: string; tone?: "primary" | "muted" };
   orderLine: { detail: string; actionable: boolean; actionLabel?: string };
@@ -2213,6 +2258,7 @@ export type ReflectionSummary = {
   hasNewPositionCandidates: boolean;
   historyIsSupplemental: boolean;
   requiredActionCount: number;
+  stockOptionalCount?: number;
   hasPending: boolean;
   /** Uses exactly the same pending actions as the direct CTA list. */
   progress: { location: string; next: string; remaining: string };
@@ -2258,8 +2304,8 @@ export const ReflectionPendingSummary = forwardRef<HTMLDivElement, {
   return (
     <div ref={ref} className={`rounded-md border p-3 ${summary.hasPending ? "border-teal-200 bg-teal-50" : "border-slate-200 bg-slate-50"}`}>
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h3 className="text-sm font-bold text-slate-950">{summary.hasPending ? "確認待ちがあります" : hasUnappliedCurrentPricePreview ? "価格候補が未反映です" : "今回の確認は完了しました"}</h3>
-        <span className="text-xs font-semibold text-slate-600">口座・履歴を含む全体の反映待ち {summary.requiredActionCount}件</span>
+        <h3 className="text-sm font-bold text-slate-950">{summary.hasPending ? "確認待ちがあります" : summary.fetchState === "not_fetched" ? "まだ取得していません" : summary.fetchState === "partial" ? "取得が一部未完了です" : summary.primaryAction?.kind === "stock_observation" ? "現在保有を確認できます" : hasUnappliedCurrentPricePreview ? "価格候補が未反映です" : "今回の確認は完了しました"}</h3>
+        <span className="text-xs font-semibold text-slate-600">全体の反映待ち {summary.requiredActionCount}件（保存・確認が必要） / 取得経緯の確認（保留可）{summary.stockOptionalCount ?? 0}件</span>
       </div>
       {hasUnappliedCurrentPricePreview ? <p className="mt-2 rounded border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-900" role="status" data-testid="unapplied-current-price-preview">取得済み価格候補があります。ダッシュボードの「未反映候補を確認・反映」から内容を再表示してください。候補はまだ保存されていません。</p> : null}
       <div className="mt-2 rounded-md border border-white/80 bg-white px-3 py-2 text-xs leading-5 text-slate-700" aria-label="Saxo確認の現在地">
@@ -2725,6 +2771,7 @@ function PositionsPreview({
   spreadPositionIds,
   spreadCandidateCount,
   spreadIssueCount,
+  holdingConnected,
   resolveLinkedSimulation,
   positionActionErrors,
   positionActionNotices,
@@ -2737,7 +2784,6 @@ function PositionsPreview({
   onOpenLinked,
   onCreateDraft,
   onCreateSyntheticForwardDraft,
-  onRecoverSyntheticForwardDraft,
   onCreateDraftFromBroken,
   onRecreateDraftFromStaleFlag,
   onDiscardDraft,
@@ -2764,6 +2810,7 @@ function PositionsPreview({
   spreadPositionIds: Set<string>;
   spreadCandidateCount: number;
   spreadIssueCount: number;
+  holdingConnected: boolean;
   resolveLinkedSimulation: (row: SaxoPositionReconciliationRow) => LinkedSimulationResolution;
   positionActionErrors: Record<string, string>;
   positionActionNotices: Record<string, string>;
@@ -2775,8 +2822,7 @@ function PositionsPreview({
   onRepairLink: (row: SaxoPositionReconciliationRow) => void;
   onOpenLinked: (row: SaxoPositionReconciliationRow, anchorId?: string) => void;
   onCreateDraft: (position: SaxoApiPositionSnapshot) => void;
-  onCreateSyntheticForwardDraft: (pair: SaxoSyntheticForwardPair, options?: { forceEntryConfirmation?: boolean }) => void;
-  onRecoverSyntheticForwardDraft?: (pair: SaxoSyntheticForwardPair, historyItems: SaxoHistoryDiscoveryItem[]) => void;
+  onCreateSyntheticForwardDraft: (pair: SaxoSyntheticForwardPair, options?: { forceEntryConfirmation?: boolean; mode?: "position_only" | "fills" }) => void;
   onCreateDraftFromBroken: (position: SaxoApiPositionSnapshot) => void;
   onRecreateDraftFromStaleFlag: (position: SaxoApiPositionSnapshot) => void;
   onDiscardDraft: (position: SaxoApiPositionSnapshot) => void;
@@ -2786,19 +2832,21 @@ function PositionsPreview({
   onOpenSyntheticForwardDashboard?: (simulationId: string) => void;
   onOpenSimulationAt: (simulationId: string, anchorId?: string) => void;
 }) {
-  const recoveredSyntheticPairKeys = useRef(new Set<string>());
   const assignedP = positions.filter((position) => position.accountAssignment === "P").length;
   const assignedN = positions.filter((position) => position.accountAssignment === "N").length;
   const unassigned = positions.filter((position) => position.accountAssignment === "unassigned").length;
   const ignored = positions.filter((position) => position.accountAssignment === "ignored").length;
-  const stockTransferRows = rows.filter((row) => isNAccountStockPosition(row.position));
-  const pendingStockTransferRows = stockTransferRows.filter(
-    (row) => row.position && !getRecordedStockTransferForPosition(row.position, simulations, stockTransfers),
-  );
+  const accountStockRows = rows.filter(row => row.position?.kind === "stock" && (row.position.accountAssignment === "P" || row.position.accountAssignment === "N"));
+  const stockTransferRows = accountStockRows.filter(row => isNAccountStockPosition(row.position));
+  const optionalStockRows = accountStockRows.filter(row => {
+    const id = row.position && stockObservationIdentity(row.position);
+    return Boolean(holdingConnected && id && positions.filter(position => stockObservationIdentity(position) === id).length === 1);
+  });
+  const pendingStockTransferRows = accountStockRows.filter(row => !optionalStockRows.includes(row) && row.position && !getRecordedStockTransferForPosition(row.position, simulations, stockTransfers));
   const recordedStockTransferRows = stockTransferRows.filter(
     (row) => row.position && getRecordedStockTransferForPosition(row.position, simulations, stockTransfers),
   );
-  const regularRows = rows.filter((row) => !isNAccountStockPosition(row.position));
+  const regularRows = rows.filter(row => !accountStockRows.includes(row));
   const syntheticPositionIds = new Set([
     ...syntheticForwardPairs.flatMap((pair) => [pair.callPosition.id, pair.putPosition.id]),
     ...syntheticForwardHolds.flatMap((hold) => [hold.callPosition.id, hold.putPosition.id]),
@@ -2812,27 +2860,16 @@ function PositionsPreview({
     const symbolConflict = resolveSaxoPositionSymbolResolution(row.position, simulations).sourceConflict;
     return isActionRequiredRegularPositionRow(row, linked, symbolConflict);
   });
+  const isReviewableSynthetic = (simulation: TradeSimulation | undefined) => Boolean(simulation && (simulation.saxoSyntheticImport?.accountingStatus === "unmatched" || (["planned", "entry_confirmation"].includes(simulation.status) && simulation.fixtureMeta?.broker === "SaxoBank" && !simulation.entryDate && !simulation.optionEntryExecutions?.length && !simulation.optionCloseExecutions?.length && simulation.optionLegs.every(leg => leg.premiumUSD === undefined || leg.premiumUSD === null))));
   const existingSyntheticPairIds = new Set(
     syntheticForwardPairs
-      .filter((pair) => Boolean(findSaxoSyntheticForwardSimulationForPair(pair, simulations, resolveSaxoSyntheticForwardFillEvidence(pair, historyItems).parentHistory?.orderId)))
+      .filter((pair) => { const found = findSaxoSyntheticForwardSimulationForPair(pair, simulations, resolveSaxoSyntheticForwardFillEvidence(pair, historyItems).parentHistory?.orderId); return Boolean(found && !isReviewableSynthetic(found)); })
       .map((pair) => pair.id),
   );
   const displaySyntheticForwardPairs = syntheticForwardPairs.filter((pair) => !existingSyntheticPairIds.has(pair.id));
   const actionRequiredRows = actionRequiredRegularRows.length + displaySyntheticForwardPairs.length + syntheticForwardHolds.length + pendingStockTransferRows.length + spreadCandidateCount;
   const confirmedCurrentHoldingRows = linkedRegularRows.length + recordedStockTransferRows.length + existingSyntheticPairIds.size;
   const draft = draftPosition ? createSaxoPositionDraftSummary(draftPosition, simulations) : null;
-  useEffect(() => {
-    if (!onRecoverSyntheticForwardDraft) return;
-    for (const pair of syntheticForwardPairs) {
-      const evidence = resolveSaxoSyntheticForwardFillEvidence(pair, historyItems);
-      const existing = findSaxoSyntheticForwardSimulationForPair(pair, simulations, evidence.parentHistory?.orderId);
-      const key = `${pair.id}:${existing?.id ?? "none"}`;
-      if (existing && shouldRecoverSaxoSyntheticForwardEntryConfirmation(existing, evidence.status === "filled") && !recoveredSyntheticPairKeys.current.has(key)) {
-        recoveredSyntheticPairKeys.current.add(key);
-        onRecoverSyntheticForwardDraft(pair, historyItems);
-      }
-    }
-  }, [historyItems, onRecoverSyntheticForwardDraft, simulations, syntheticForwardPairs]);
   return (
     <div className="rounded-md border border-slate-200 p-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2912,7 +2949,7 @@ function PositionsPreview({
                 const existingSynthetic = findSaxoSyntheticForwardSimulationForPair(pair, simulations, evidence.parentHistory?.orderId);
                 const drafted = draftedPositionIds.includes(pair.callPosition.id) || draftedPositionIds.includes(pair.putPosition.id);
                 const saved = Boolean(existingSynthetic && isSyntheticForwardEntrySaved(existingSynthetic));
-                return <SyntheticForwardPairRow key={pair.id} pair={pair} filled={evidence.status === "filled"} integrated={Boolean(existingSynthetic)} saved={saved} drafted={drafted} recoveryRequired={drafted && !existingSynthetic} onCreateDraft={onCreateSyntheticForwardDraft} onOpenDashboard={existingSynthetic ? () => onOpenSyntheticForwardDashboard?.(existingSynthetic.id) : undefined} />;
+                return <SyntheticForwardPairRow key={pair.id} pair={pair} filled={evidence.status === "filled"} evidence={evidence} integrated={Boolean(existingSynthetic && !isReviewableSynthetic(existingSynthetic))} saved={saved && !isReviewableSynthetic(existingSynthetic)} drafted={drafted && !isReviewableSynthetic(existingSynthetic)} recoveryRequired={drafted && !existingSynthetic} onCreateDraft={onCreateSyntheticForwardDraft} onOpenDashboard={existingSynthetic ? () => onOpenSyntheticForwardDashboard?.(existingSynthetic.id) : undefined} />;
               })}
               {syntheticForwardHolds.map((hold) => (
                 <SyntheticForwardHoldRow key={hold.id} hold={hold} />
@@ -3034,12 +3071,12 @@ function NStockTransferCandidates({
         <div>
           <h4 className="text-sm font-bold text-teal-950">N口座の現物株確認</h4>
           <p className="mt-1 text-xs leading-5 text-teal-900">
-            SaxoではN口座に現物株が確認されました。これは新規オプション建玉ではありません。3-Aには進みません。
+            SaxoではN口座に現物株が確認されました。新規オプションの登録は不要です。
             既にP→N移管済みの株式は照合済みの現在保有として扱い、追加反映は不要です。
           </p>
         </div>
         <span className="rounded bg-white px-2 py-1 text-xs font-bold text-teal-800">
-          P→N未処理候補 {rows.filter((row) => row.position && !getRecordedStockTransferForPosition(row.position, simulations, stockTransfers)).length}件
+          現在保有の確認候補 {rows.filter((row) => row.position && !getRecordedStockTransferForPosition(row.position, simulations, stockTransfers)).length}件
         </span>
       </div>
       <div className="mt-3 grid gap-3">
@@ -3074,13 +3111,11 @@ function NStockTransferCandidates({
                     SaxoではN口座に{formatMaybeValue(getSaxoStockShares(position))}株があります。
                     {recordedTransfer
                       ? " すでにホイール管理のN株式保有として照合済みです。新しく反映する必要はありません。"
-                      : hasAutoAssignmentCorrelation(position)
-                        ? " AutoAssignmentがあるため、P売り権利行使由来の移管候補として扱います。"
-                        : " 既存のP口座取得株と照合して移管候補として確認します。"}
+                      : " 取得経緯は未確認です。現在保有と過去の記録は別々に確認してください。"}
                   </p>
                 </div>
                 <span className="rounded bg-teal-100 px-2 py-1 text-xs font-bold text-teal-900">
-                  {recordedTransfer ? "照合済みの現在保有確認" : "P→N移管確認候補"}
+                  {recordedTransfer ? "記録済みの移管を確認" : "現在保有・出自未確認"}
                 </span>
               </div>
               <div className="mt-2 grid gap-2 text-xs sm:grid-cols-4">
@@ -3104,7 +3139,7 @@ function NStockTransferCandidates({
                 </div>
               ) : (
                 <div className="mt-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs leading-5 text-amber-900">
-                  N口座に現物株がありますが、既存のP口座取得株と一致しません。株数・取得単価・権利行使済み建玉を確認してください。
+                  N口座に現物株が観測されました。取得経緯は未確認です。
                 </div>
               )}
               {recordedTransfer ? (
@@ -3142,14 +3177,10 @@ function NStockTransferCandidates({
                     </span>
                   </>
                 ) : primaryMatch ? (
-                  <button
-                    type="button"
-                    className="inline-flex items-center gap-1 rounded-md bg-teal-700 px-3 py-2 text-sm font-bold text-white hover:bg-teal-800"
-                    onClick={() => onCreateStockTransfer(position, primaryMatch.id)}
-                  >
-                    <RefreshCw size={15} />
-                    P→N株式移管を記録
-                  </button>
+                  <>
+                    <button type="button" disabled onClick={() => onCreateStockTransfer(position, primaryMatch.id)} className="rounded-md border border-slate-300 px-3 py-2 text-xs opacity-50">P→N株式移管を記録</button>
+                    <span className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950">P→N移管の入出庫明細などの根拠が未確認のため、移管は記録できません。</span>
+                  </>
                 ) : null}
                 {primaryMatch ? (
                   <button
@@ -3191,7 +3222,7 @@ function NStockTransferCandidates({
                     <DraftRow label="current price" value={formatMaybeValue(position.currentStockPrice ?? position.currentPrice, position.currency)} />
                   </dl>
                   <p className="mt-2">
-                    symbolが未取得でも、AutoAssignment、株数、平均取得単価、既存P口座の権利行使済み株式取得記録から候補提示します。未取得項目は0扱いしません。
+                    銘柄を確認できないため、移管元や取得経緯は推定しません。商品情報を再取得してください。
                   </p>
                 </div>
               ) : null}
@@ -3356,6 +3387,7 @@ function OrderRow({
 
 export function HistoryDiscoveryPreview({
   endpoints,
+  workActionCount,
   fetchedAt,
   isLoading,
   historyDraft,
@@ -3375,6 +3407,7 @@ export function HistoryDiscoveryPreview({
   onShowEndedHistory,
 }: {
   endpoints: SaxoHistoryDiscoveryEndpoint[];
+  workActionCount?: number;
   fetchedAt: string;
   isLoading: boolean;
   historyDraft: SaxoHistoryDiscoveryItem | null;
@@ -3427,6 +3460,7 @@ export function HistoryDiscoveryPreview({
     }),
   );
   const actionRequiredHistoryCount = completionSummary.actionRequiredCount;
+  const resolutionActionCount = workActionCount ?? Math.max(0, actionRequiredHistoryCount - recoveryItems.length);
   const completedOrOutOfScopeCount = completionSummary.completedOrOutOfScopeCount;
   const hasCreatableItems = creatableItems.length > 0;
   const isPendingConfirmation = (item: SaxoHistoryDiscoveryItem) => reflectionStates[item.id]?.status === "candidate";
@@ -3489,7 +3523,7 @@ export function HistoryDiscoveryPreview({
       <p className="mt-2 text-xs text-slate-500">最終確認: {fetchedAt ? new Date(fetchedAt).toLocaleString("ja-JP") : "未確認"}</p>
       {fetchedAt && historyItems.length > 0 ? (
         <div className="mt-3 grid gap-2 text-xs font-semibold text-slate-700 sm:grid-cols-3">
-          <div className="rounded bg-slate-50 px-3 py-2">今ユーザーが処理する履歴候補: {actionRequiredHistoryCount}件</div>
+          <div className="rounded bg-slate-50 px-3 py-2">今ユーザーが処理する確認: {resolutionActionCount}件</div>
           {recoveryItems.length > 0 ? <div className="rounded bg-amber-50 px-3 py-2 text-amber-900">監査用の復旧候補: {recoveryItems.length}件</div> : null}
           <div className="rounded bg-teal-50 px-3 py-2 text-teal-900">確認済みまたは対象外: {completedOrOutOfScopeCount}件</div>
         </div>
@@ -3509,7 +3543,7 @@ export function HistoryDiscoveryPreview({
               履歴候補を取得
             </button>
           </div>
-        ) : historyItems.length > 0 && actionRequiredHistoryCount > 0 ? (
+        ) : historyItems.length > 0 && resolutionActionCount > 0 ? (
           <div className="grid gap-3">
             <div className="text-sm leading-6 text-slate-700">
               {assignmentImportantCount > 0 ? (
@@ -3567,7 +3601,7 @@ export function HistoryDiscoveryPreview({
         ) : historyItems.length > 0 ? (
           <div className="rounded-md border border-teal-200 bg-teal-50 p-3 text-sm leading-6 text-teal-950">
             <div className="font-bold">今回の取得で追加処理はありません。</div>
-            <p className="mt-1 text-xs">反映済みの決済は建玉ダッシュボードの終了履歴に保存されています。</p>
+            <p className="mt-1 text-xs">今回操作できる確認はありません。過去の監査候補は別に保持しています。</p>
             {onShowEndedHistory ? (
               <button type="button" className="mt-2 rounded-md border border-teal-300 bg-white px-3 py-1.5 text-xs font-bold text-teal-900" onClick={onShowEndedHistory}>
                 反映済みの終了建玉を表示
@@ -3585,6 +3619,7 @@ export function HistoryDiscoveryPreview({
           </div>
         )}
       </div>
+      {brokenCount > 0 && resolutionActionCount === 0 ? <details className="mt-3 rounded border border-slate-200 p-3 text-xs"><summary className="cursor-pointer font-semibold">過去履歴の監査（必要時） {brokenCount}件</summary><p className="mt-2">参照先が確認できない候補です。正式実績の欠損とは限りません。一括再作成せず、必要な項目だけ確認してください。</p></details> : null}
       {showCompletedHistory ? (
       <div className="mt-3 grid gap-2">
         {endpoints.length === 0 ? (
@@ -3919,6 +3954,7 @@ function getHistoryCandidateAnchorId(
 
 export function SyntheticForwardPairRow({
   pair,
+  evidence,
   drafted,
   filled = false,
   integrated = false,
@@ -3928,14 +3964,19 @@ export function SyntheticForwardPairRow({
   onOpenDashboard,
 }: {
   pair: SaxoSyntheticForwardPair;
+  evidence?: ReturnType<typeof resolveSaxoSyntheticForwardFillEvidence>;
   drafted: boolean;
   filled?: boolean;
   integrated?: boolean;
   saved?: boolean;
   recoveryRequired?: boolean;
-  onCreateDraft: (pair: SaxoSyntheticForwardPair) => void;
+  onCreateDraft: (pair: SaxoSyntheticForwardPair, options?: { mode?: "position_only" | "fills" }) => void;
   onOpenDashboard?: () => void;
 }) {
+  const [positionOnlyReviewed, setPositionOnlyReviewed] = useState(false);
+  const [fillsReviewed, setFillsReviewed] = useState(false);
+  const fills = [...(evidence?.callHistories ?? []), ...(evidence?.putHistories ?? [])];
+  const directFills = filled && Boolean(evidence && hasReviewedSyntheticAccountingEvidence(pair, evidence));
   return (
     <tr className="border-b border-teal-100 bg-teal-50 align-top">
       <td className="py-2 pr-3">
@@ -3953,18 +3994,20 @@ export function SyntheticForwardPairRow({
       <td className="py-2 pr-3">
         <span className="rounded bg-teal-100 px-2 py-1 text-xs font-bold text-teal-900">{saved ? "保存済み" : integrated && filled ? "二脚建玉中・親情報要確認" : integrated ? "3-A反映済み" : filled ? "二脚約定済み" : "二脚統合候補"}</span>
         <p className="mt-1 max-w-[290px] text-xs leading-5 text-teal-900">
-          {saved ? "二脚と親シンセティック建玉は保存済みです。新規保存や下書き破棄は行いません。" : recoveryRequired ? "二脚の約定は保存済みですが、親シンセティック建玉が未作成です。親建玉だけを復旧します。" : integrated && filled ? "二脚は建玉中です。ネット約定、実績総手数料、注文時必要証拠金を親建玉で確認してください。" : integrated ? "親注文と二脚を統合済みです。重複作成せず、保存済みの3-Aを開きます。" : filled ? "親SyntheticUnderlying注文と二脚の約定履歴を確認しました。親注文のネット約定価格を正として3-Aへ反映します。" : "個別の「建玉入力へ下書き反映」と「今回は無視」は利用しません。親SyntheticUnderlying注文のネット約定価格を3-Aで確認します。"}
+          {saved ? "二脚と親シンセティック建玉は保存済みです。新規保存や下書き破棄は行いません。" : recoveryRequired ? "二脚の約定は保存済みですが、親シンセティック建玉が未作成です。" : integrated ? "既存の二脚記録を確認します。" : filled ? "取得済みの親・二脚の約定履歴を確認します。" : "現在保有は観測済みですが、開始日・価格・費用は未照合です。推定値は保存せず、確認後に現在保有だけを記録できます。"}
         </p>
       </td>
       <td className="py-2">
+        {!saved && !integrated && directFills ? <><p className="mb-1 text-xs">{fills.map((item, index) => `${index < (evidence?.callHistories.length ?? 0) ? "C買い" : "P売り"}: ${item.tradeDate} / ${item.price} USD / ${Math.abs(item.quantity!)}枚 / 費用 ${item.transactionCost}（${item.transactionCostSource === "direct" ? "Saxo明細" : "同一通貨の記帳差額"}）`).join("、")}</p><label className="mb-2 block text-xs"><input type="checkbox" checked={fillsReviewed} onChange={event => setFillsReviewed(event.target.checked)} /> 取得済みの両脚の約定と費用を確認しました</label></> : null}
+        {!saved && !integrated && !directFills ? <label className="mb-2 block text-xs"><input type="checkbox" checked={positionOnlyReviewed} onChange={event => setPositionOnlyReviewed(event.target.checked)} /> 開始約定は未照合のまま、現在保有のみを記録することを確認</label> : null}
         <button
           type="button"
           className="inline-flex items-center gap-1 rounded border border-teal-700 bg-teal-700 px-3 py-1.5 text-xs font-bold text-white hover:bg-teal-800 disabled:cursor-not-allowed disabled:opacity-40"
-          onClick={() => saved ? onOpenDashboard?.() : onCreateDraft(pair)}
-          disabled={drafted && !integrated && !recoveryRequired}
+          onClick={() => saved || integrated ? onOpenDashboard?.() : onCreateDraft(pair, directFills ? { mode: "fills" } : { mode: "position_only" })}
+          disabled={(drafted && !integrated && !recoveryRequired) || (!saved && !integrated && (directFills ? !fillsReviewed : !positionOnlyReviewed)) || evidence?.status === "conflict"}
         >
           <FilePlus2 size={13} />
-          {saved ? "建玉ダッシュボードで確認" : recoveryRequired ? "シンセティック建玉を復旧して確認" : integrated && filled ? "親シンセティックの確定情報を確認" : integrated ? "確認済みの3-Aを開く" : filled ? "約定済み二脚を統合して3-Aで確認" : drafted ? "統合下書き反映済み" : "2脚をシンセティックとして下書き反映"}
+          {saved ? "建玉ダッシュボードで確認" : integrated ? "既存記録を開く" : directFills ? "確認した二脚の開始実績を記録" : "現在保有を未照合のまま記録"}
         </button>
       </td>
     </tr>
@@ -4504,8 +4547,8 @@ function hasAutoAssignmentCorrelation(position: SaxoApiPositionSnapshot): boolea
 function findPnTransferSourceSimulations(position: SaxoApiPositionSnapshot, simulations: TradeSimulation[]): TradeSimulation[] {
   const shares = getSaxoStockShares(position);
   const averagePrice = getSaxoStockAveragePrice(position);
-  const positionTicker = normalizeStockTicker(position.symbol ?? position.underlyingName ?? position.instrumentCode);
-  if (shares <= 0) return [];
+  const positionTicker = normalizeStockTicker(position.symbol);
+  if (!positionTicker || !position.accountKey || !Number.isFinite(position.uic) || shares <= 0 || averagePrice === undefined || !Number.isFinite(averagePrice) || position.stockIdentityStatus !== "verified") return [];
   return simulations
     .filter((simulation) => {
       const acquisition = simulation.stockAcquisition;
@@ -4518,7 +4561,7 @@ function findPnTransferSourceSimulations(position: SaxoApiPositionSnapshot, simu
         return false;
       }
       const simulationTicker = normalizeStockTicker(simulation.ticker);
-      if (positionTicker && simulationTicker && positionTicker !== simulationTicker) {
+      if (!simulationTicker || positionTicker !== simulationTicker) {
         return false;
       }
       return true;
@@ -5140,9 +5183,9 @@ function getAssignmentWorkflowState(
   const acquisition = simulation.stockAcquisition;
   const transferred = Boolean(findStockTransferForSimulation(simulation, stockTransfers));
   const completed =
-    transferred ||
+    !isPendingSaxoStockAcquisition(simulation) && (transferred ||
     acquisition?.confirmationStatus === "confirmed" ||
-    isStockAcquisitionRequiredFieldsComplete(simulation);
+    isStockAcquisitionRequiredFieldsComplete(simulation));
   return { completed, transferred };
 }
 
@@ -5214,6 +5257,9 @@ export function createReflectionSummary({
   spreadCandidates = [],
   spreadIssues = [],
   spreadPositionIds = new Set<string>(),
+  holdingConnected = false,
+  viewedStockIdentities = [],
+  fetchState = "complete",
 }: {
   mappedSnapshots: Array<{ accountCode: SaxoAccountCode; mapping?: SaxoAccountMapping; snapshot?: SaxoApiAccountSnapshot }>;
   accountInputs: AccountInputs;
@@ -5226,6 +5272,9 @@ export function createReflectionSummary({
   spreadCandidates?: StrategyCandidate[];
   spreadIssues?: SpreadImportIssue[];
   spreadPositionIds?: Set<string>;
+  holdingConnected?: boolean;
+  viewedStockIdentities?: string[];
+  fetchState?: "not_fetched" | "partial" | "complete";
 }): ReflectionSummary {
   const accountLines = mappedSnapshots.map(({ accountCode, mapping, snapshot }) => {
     if (!mapping) {
@@ -5250,14 +5299,15 @@ export function createReflectionSummary({
       target: "snapshot" as const,
     };
   });
-  const stockTransferCandidateRows = positionRows.filter((row) => isNAccountStockPosition(row.position));
-  const pendingStockTransferCandidateRows = stockTransferCandidateRows.filter(
-    (row) => row.position && !getRecordedStockTransferForPosition(row.position, simulations, stockTransfers),
-  );
+  const stockTransferCandidateRows = positionRows.filter((row) => row.position?.kind === "stock" && (row.position.accountAssignment === "P" || row.position.accountAssignment === "N"));
+  const allPositions = positionRows.flatMap(row => row.position ? [row.position] : []);
+  const optionalStocks = stockTransferCandidateRows.filter(row => { const identity = row.position && stockObservationIdentity(row.position); return Boolean(holdingConnected && identity && allPositions.filter(p => stockObservationIdentity(p) === identity).length === 1); });
+  const nextStock = optionalStocks.find(row => row.position && !viewedStockIdentities.includes(stockObservationIdentity(row.position)!));
+  const pendingStockTransferCandidateRows = stockTransferCandidateRows.filter(row => !optionalStocks.includes(row) && row.position && !getRecordedStockTransferForPosition(row.position, simulations, stockTransfers));
   const recordedStockTransferCandidateRows = stockTransferCandidateRows.filter(
     (row) => row.position && getRecordedStockTransferForPosition(row.position, simulations, stockTransfers),
   );
-  const regularPositionRows = positionRows.filter((row) => !isNAccountStockPosition(row.position) && (!row.position || !spreadPositionIds.has(row.position.id)));
+  const regularPositionRows = positionRows.filter((row) => !stockTransferCandidateRows.includes(row) && (!row.position || !spreadPositionIds.has(row.position.id)));
   const stockTransferCandidates = pendingStockTransferCandidateRows.filter((row) =>
     row.position ? findPnTransferSourceSimulations(row.position, simulations).length > 0 : false,
   ).length;
@@ -5351,7 +5401,10 @@ export function createReflectionSummary({
   const accountActionCount = accountLines.filter((line) => line.actionable).length;
   const positionRequiredCount = newPositions + unknownPositions + pendingStockTransferCandidateRows.length + spreadRequiredCount;
   const requiredActionCount = accountActionCount + positionRequiredCount + historyRequiredCount + orderActions.length;
-  const primaryAction: ReflectionPendingAction | undefined = spreadCandidates[0]
+  const unresolvedMapping = accountLines.find(line => line.actionable && line.target === "mapping");
+  const primaryAction: ReflectionPendingAction | undefined = unresolvedMapping
+    ? { kind: "account", accountCode: unresolvedMapping.key as SaxoAccountCode, target: "mapping", label: `${unresolvedMapping.key}口座の割り当てを確認`, actionLabel: `${unresolvedMapping.key}口座の割り当てを確認へ` }
+    : spreadCandidates[0]
     ? { kind: "spread", label: `${spreadCandidates[0].fills[0].contract.ticker} ${getStrategyLabel(spreadCandidates[0].strategyType ?? "custom")}の2脚を確認`, actionLabel: `${spreadCandidates[0].fills[0].contract.ticker} ${getStrategyLabel(spreadCandidates[0].strategyType ?? "custom")}：2脚を確認` }
     : hasNewPositionCandidates
     ? { kind: "position", label: "建玉候補を確認", actionLabel: "建玉候補を確認して反映へ" }
@@ -5371,6 +5424,8 @@ export function createReflectionSummary({
               label: historyActions[0].spreadCloseBatch ? `${historyActions[0].item.symbol ?? "対象銘柄"}の${historyActions[0].spreadCloseBatch.strategyLabel ?? "2脚戦略"}を確認` : `${historyActions[0].item.symbol ?? "履歴候補"}の履歴候補を確認`,
               actionLabel: historyActions[0].spreadCloseBatch ? `${historyActions[0].item.symbol ?? "対象銘柄"}の2脚の決済内容を確認する` : historyActions[0].mode === "return" ? "履歴候補の確認へ戻る" : "履歴候補を確認して反映へ",
             }
+          : nextStock?.position
+            ? { kind: "stock_observation", identity: stockObservationIdentity(nextStock.position)!, label: `${nextStock.position.symbol}の現在保有を確認`, actionLabel: `${nextStock.position.symbol}の現在保有を確認` }
           : accountLines.find((line) => line.actionable)
             ? (() => {
                 const line = accountLines.find((item) => item.actionable)!;
@@ -5382,8 +5437,12 @@ export function createReflectionSummary({
                   actionLabel: line.target === "snapshot" ? `${line.key}口座の差分を確認して反映へ` : `${line.key}口座の割り当てを確認へ`,
                 };
               })()
-            : undefined;
-  const progress = requiredActionCount === 0
+            : fetchState !== "complete" ? { kind: "fetch", label: fetchState === "not_fetched" ? "まだ取得していません" : "未取得の情報を確認", actionLabel: "まとめて取得" } : undefined;
+  const progress = requiredActionCount === 0 && fetchState !== "complete" && !nextStock
+    ? { location: fetchState === "not_fetched" ? "まだ取得していません" : "一部取得済み", next: "まとめて取得して確認", remaining: fetchState === "not_fetched" ? "取得前" : "取得済み範囲の反映待ち0件・未取得あり" }
+    : requiredActionCount === 0 && optionalStocks.length > 0
+    ? { location: "現在保有を取得", next: nextStock?.position ? `${nextStock.position.symbol}の現在保有を確認` : "取得経緯の確認は保留できます", remaining: `取得経緯の確認 ${optionalStocks.length}件（保留可）` }
+    : requiredActionCount === 0
     ? {
         location: "Saxo取得・照合完了",
         next: "今回の確認は完了しました",
@@ -5393,34 +5452,37 @@ export function createReflectionSummary({
       ? {
           location: "Saxo取得完了",
           next: primaryAction.label,
-          remaining: requiredActionCount === 1 ? "1操作" : `${primaryAction.kind === "order" ? "出口ルール1操作" : "最優先1操作"} / ほか${requiredActionCount - 1}件`,
+          remaining: `必要な確認 ${requiredActionCount}件${optionalStocks.length ? ` / 取得経緯 ${optionalStocks.length}件（保留可）` : ""}`,
         }
       : {
           location: "Saxo取得完了",
           next: "確認対象を解決できません",
           remaining: `${requiredActionCount}操作`,
         };
-  const nextActionDetail = spreadCandidates.length > 0
+  const nextActionDetail = primaryAction?.kind === "fetch" ? "まだ取得していない情報があります。まとめて取得してから確認してください。"
+    : primaryAction?.kind === "stock_observation" ? "まず現在保有を表示します。残高更新や過去の取得記録の確認は別の操作です。取得経緯は保留できます。"
+    : primaryAction?.kind === "account" && primaryAction.target === "snapshot" ? "次は口座残高の差分を確認してください。保存するまでは残高は変わりません。"
+    : spreadCandidates.length > 0
     ? `次は2脚戦略候補を確認: 2脚の取得済み約定と費用を確認してから、1つの戦略として反映します。`
     : hasNewPositionCandidates
     ? `次は建玉候補を反映: 建玉候補を開き、各候補の「建玉入力へ下書き反映」を押してください。履歴候補は建玉反映後の補完確認です。`
     : positionNeedsAction
-      ? "次は建玉候補を確認: 既存建玉との照合やP→N移管候補を先に整理してください。履歴候補は補完作業として後で確認します。"
+      ? "次は建玉候補を確認: 既存建玉との照合を確認してください。現物株の取得経緯は別途確認できます。"
       : orderActionable
         ? "次はSaxo出口注文を確認: 注文内容をアプリ内の出口ルールとして確認します。Saxo側の注文は変更しません。"
       : historyActionable
         ? "次は履歴候補を確認: 建玉候補の未処理がなければ、決済実績・権利行使・株式譲渡候補を確認してください。"
         : "今回の取得で追加処理はありません。必要な場合だけ、照合済みの建玉や反映済み履歴を任意確認してください。";
   return {
+    fetchState,
+    stockOptionalCount: optionalStocks.length,
     accountLines,
     positionLine: {
       detail:
         positionRows.length === 0
           ? "未取得"
           : stockTransferCandidateRows.length > 0
-            ? pendingStockTransferCandidateRows.length > 0
-              ? `P→N移管候補${stockTransferCandidates}件${recordedStockTransferCandidateRows.length > 0 ? ` / 照合済み現在保有${recordedStockTransferCandidateRows.length}件` : ""}${regularPositionRows.length > 0 ? ` / 通常建玉候補${regularPositionRows.length}件` : ""}`
-              : `照合済みの現在保有確認${recordedStockTransferCandidateRows.length}件${regularPositionRows.length > 0 ? ` / 通常建玉候補${regularPositionRows.length}件` : ""}`
+            ? `現在保有の観測${optionalStocks.length}件（取得経緯は保留可）${pendingStockTransferCandidateRows.length ? ` / 現物の照合待ち${pendingStockTransferCandidateRows.length}件` : ""}${regularPositionRows.length ? ` / 通常建玉候補${regularPositionRows.length}件` : ""}`
             : `新規${newPositions}件 / 2脚戦略候補${spreadRequiredCount}件 / 既存候補${matchedPositions}件 / 要確認${unknownPositions}件${spreadIssues.length ? ` / 取込停止${spreadIssues.length}件` : ""}`,
       actionable: positionActionable,
       actionLabel: hasNewPositionCandidates

@@ -6,6 +6,7 @@ import {
   hasUnconfirmedCloseExecutionDraft,
 } from "./optionCloseExecutions";
 import { hasUnconfirmedOptionEntryExecutions } from "./optionEntryExecutions";
+import { isPendingSaxoStockAcquisition } from "./saxoAssignmentState";
 
 function task(simulation: TradeSimulation, task: Omit<WorkflowTask, "simulationId">): WorkflowTask {
   return { ...task, simulationId: simulation.id };
@@ -16,6 +17,12 @@ export function getWorkflowTasks(simulation: TradeSimulation): WorkflowTask[] {
   const longLegs = getLongOptionLegs(simulation);
   const closeCompletion = getOptionCloseCompletion(simulation);
   const tasks: WorkflowTask[] = [];
+
+  if (isPendingSaxoStockAcquisition(simulation)) return [task(simulation, {
+    id: `${simulation.id}-confirm-saxo-acquisition`, type: "enter_stock_acquisition", severity: "warning",
+    label: "権利行使・取得の正式確認待ち", detail: "Saxo候補は未確認です。取得履歴の根拠を確認して正式保存してください。",
+    actionLabel: "取得記録を確認", targetAnchor: "stock-acquisition", focusField: "shares",
+  })];
 
   if (simulation.status === "planned") {
     return [

@@ -4,6 +4,7 @@ import { resolveCloseCommissionUSD } from "./closeCommissionStandard";
 import { resolveCurrentEstimateFx, type ResolvedCurrentEstimateFx } from "./currentEstimateFx";
 import { getOptionCloseCompletion, getRemainingOptionLegs } from "./optionCloseExecutions";
 import { getCanonicalOptionEntryExecutions } from "./optionEntryExecutions";
+import { isValidCalendarDate, resolveSyntheticPositionDates } from "./syntheticPositionDates";
 import type { FxQuote } from "@/lib/marketData";
 
 export type PutAssignmentPolicy = "accept" | "avoid" | "unknown";
@@ -123,8 +124,17 @@ export function applySyntheticPutAssignmentPolicy(simulation: TradeSimulation, p
 
 export function calculateCurrentPositionEstimate(simulation: TradeSimulation, now = new Date(), currentFxQuote?: FxQuote | null): CurrentPositionEstimate {
   if (simulation.status !== "open") return { kind: "not_applicable" };
+  if (simulation.saxoSyntheticImport?.accountingStatus === "unmatched") return missing("開始実績 未照合", [{ field: "entry_execution" }]);
   const isPJPY = simulation.accountEnvironment === "PROD_P_JPY_SETTLEMENT";
-  const elapsedDays = Math.max(1, Math.floor((now.getTime() - new Date(`${simulation.entryDate}T00:00:00`).getTime()) / 86_400_000));
+  const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Tokyo", year: "numeric", month: "2-digit", day: "2-digit" }).format(now);
+  const syntheticDates = simulation.strategyType === "synthetic_forward" ? resolveSyntheticPositionDates(simulation, today) : undefined;
+  const entryDate = simulation.strategyType === "synthetic_forward" ? syntheticDates?.status === "ready" ? syntheticDates.entryDate : undefined : isValidCalendarDate(simulation.entryDate) ? simulation.entryDate : undefined;
+  if (!entryDate) {
+    const conflict = syntheticDates?.status === "entry_date_conflict" || syntheticDates?.status === "expiry_conflict";
+    return missing(conflict ? "建玉日・満期日 競合" : "建玉日 未確認", [{ field: "denominator" }]);
+  }
+  const elapsed = (Date.parse(`${today}T00:00:00Z`) - Date.parse(`${entryDate}T00:00:00Z`)) / 86400000;
+  const elapsedDays = Number.isFinite(elapsed) && elapsed >= 0 ? Math.max(1, Math.floor(elapsed)) : Number.NaN;
   if (!Number.isFinite(elapsedDays)) return missing("建玉日 未取得", [{ field: "denominator" }]);
   const denominator=resolveCurrentPositionEstimateDenominator(simulation);
   if (simulation.strategyType === "synthetic_forward") {
