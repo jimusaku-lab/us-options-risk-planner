@@ -1,5 +1,6 @@
 import type { OptionLeg, StockSettlement, TradeSimulation, WheelCycle, WheelEvent, WheelPhase } from "@/types/domain";
 import { calculateOptionCloseExecutionResults } from "@/domain/optionCloseExecutions";
+import { validOpeningStockBalance } from "@/domain/currentStockWheel";
 
 export const WHEEL_RECONCILIATION_VERSION = 2;
 
@@ -222,7 +223,7 @@ export function reconcileWheelDerivedState(params: {
     });
   }
 
-  cycles = cycles.filter((cycle) => cycle.eventIds.length > 0 || cycle.linkedSimulationIds.length > 0 || !managedCycleIds.has(cycle.id));
+  cycles = cycles.filter((cycle) => validOpeningStockBalance(cycle.openingStockBalance) || cycle.eventIds.length > 0 || cycle.linkedSimulationIds.length > 0 || !managedCycleIds.has(cycle.id));
   const orderedEvents = events.sort(compareWheelEvents);
   return { cycles, events: orderedEvents,
     changed: JSON.stringify(cycles) !== JSON.stringify(originalCycles) || JSON.stringify(orderedEvents) !== JSON.stringify(originalEvents),

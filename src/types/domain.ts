@@ -821,6 +821,18 @@ export type WheelCycle = {
   closedAt?: string;
   memo?: string;
   reconciliationVersion?: number;
+  openingStockBalance?: {
+    source: "saxo_current_position";
+    environment: "live";
+    accountKey: string;
+    uic: number;
+    positionId: string;
+    observedAt: string;
+    registeredAt: string;
+    shares: number;
+    averageCostUSD: number;
+    priorHistory: "unreconciled";
+  };
 };
 
 export type WheelPhase =

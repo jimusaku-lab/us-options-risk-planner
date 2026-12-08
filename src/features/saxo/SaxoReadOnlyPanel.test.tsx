@@ -220,7 +220,7 @@ it("R4 keeps a blocked spread visible as a stop reason without inventing a resol
   ] as never;
   const summary = createReflectionSummary({ mappedSnapshots: [], accountInputs: { P: { cashBalance: 0 } as never, N: { cashBalance: 0 } as never }, positionRows: rows, simulations: [], stockTransfers: [], orders: [], historyEndpoints: [], historyReflectionStates: {}, spreadIssues: [{ code: "account_identity", label: "SAMPLE", reason: "口座を一意に照合できません" }], spreadPositionIds: new Set(["TEST-long", "TEST-short"]) });
   expect(summary.requiredActionCount).toBe(0);
-  expect(summary.positionLine.detail).toContain("取込停止1件");
+  expect(summary.positionLine.detail).toContain("新規スプレッド追加の判定待ち1件");
   expect(summary.primaryAction).toBeUndefined();
 });
 

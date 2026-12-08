@@ -164,6 +164,7 @@ export function SaxoReadOnlyPanel({
   onOrdersChange,
   onPositionsChange,
   onHoldingObservationChange,
+  holdingEntryRequest = 0,
   onHistoryCandidatesChange,
   onHistoryFetchStateChange,
   onCreateHistoryDraft,
@@ -201,7 +202,8 @@ export function SaxoReadOnlyPanel({
   onApplyAccountState: (accountCode: SaxoAccountCode, patch: Partial<AccountState>) => void;
   onOrdersChange?: (orders: SaxoApiOrderSnapshot[]) => void;
   onPositionsChange?: (positions: SaxoApiPositionSnapshot[]) => void;
-  onHoldingObservationChange?: (observation: { positions: SaxoApiPositionSnapshot[]; coverage: "complete" | "partial" | "unknown"; connected: boolean }) => void;
+  onHoldingObservationChange?: (observation: { positions: SaxoApiPositionSnapshot[]; coverage: "complete" | "partial" | "unknown"; connected: boolean; phase:string }) => void;
+  holdingEntryRequest?: number;
   onOpenStockObservation?: (identity: string) => void;
   onHistoryCandidatesChange?: (items: SaxoHistoryDiscoveryItem[]) => void;
   onHistoryFetchStateChange?: (state: OpeningHistoryFetchState) => void;
@@ -243,6 +245,7 @@ export function SaxoReadOnlyPanel({
   const [showOtherAccounts, setShowOtherAccounts] = useState(false);
   const [showPnSettings, setShowPnSettings] = useState(false);
   const [showIndividualFetch, setShowIndividualFetch] = useState(false);
+  const [positionFetchPhase, setPositionFetchPhase] = useState<"not_fetched" | "fetching" | "failed" | "ready">("not_fetched");
   const [status, setStatus] = useState<SaxoApiStatus | null>(null);
   const [configStatus, setConfigStatus] = useState<SaxoConfigStatus | null>(null);
   const [accounts, setAccounts] = useState<SaxoApiAccount[]>([]);
@@ -390,8 +393,18 @@ export function SaxoReadOnlyPanel({
   }, [mappedPositions, onPositionsChange]);
   useEffect(() => {
     const connected = Boolean(status?.connected && !localApiDown && positionsFetchedAt && positionCoverage !== "unknown");
-    onHoldingObservationChange?.({ positions: mappedPositions, coverage: connected ? positionCoverage : "unknown", connected });
-  }, [mappedPositions, positionsFetchedAt, positionCoverage, status?.connected, localApiDown, onHoldingObservationChange]);
+    const phase = localApiDown || (status && !status.connected) ? "disconnected" : !status ? "checking" : positionFetchPhase === "ready" ? positionCoverage : positionFetchPhase;
+    onHoldingObservationChange?.({ positions: mappedPositions, coverage: connected ? positionCoverage : "unknown", connected: connected && positionFetchPhase === "ready", phase });
+  }, [mappedPositions, positionsFetchedAt, positionCoverage, status?.connected, localApiDown, onHoldingObservationChange, positionFetchPhase]);
+  useEffect(() => {
+    if (!holdingEntryRequest) return;
+    if (status?.connected && !localApiDown) setShowIndividualFetch(true);
+    const timer = window.setTimeout(() => {
+      const target = document.getElementById(status?.connected && !localApiDown ? "saxo-fetch-positions" : "saxo-connection-entry") ?? document.getElementById("saxo-api-details");
+      target?.scrollIntoView({ block: "center" }); target?.focus({ preventScroll: true });
+    }, 100);
+    return () => window.clearTimeout(timer);
+  }, [holdingEntryRequest, status?.connected, localApiDown]);
 
   const positionRows = useMemo(
     () => reconcileSaxoPositions(simulations, mappedPositions),
@@ -855,14 +868,17 @@ export function SaxoReadOnlyPanel({
     }
     setPositionCoverage("unknown");
     setIsLoading(true);
+    setPositionFetchPhase("fetching");
     try {
       const response = await fetchSaxoPositionsSnapshot();
       setPositions(response.positions.map((position) => ({ ...position, environment: response.environment })));
       setPositionsFetchedAt(response.fetchedAt);
       setPositionCoverage(response.coverage?.status ?? "partial");
+      setPositionFetchPhase("ready");
       setMessage(`${response.positions.length}件の現在建玉を取得しました。P/N割当済み口座だけを照合対象にしています。`);
       await refreshStatus();
     } catch (error) {
+      setPositionFetchPhase("failed");
       await refreshStatus();
       setMessage(error instanceof Error ? error.message : "現在建玉を取得できませんでした。");
     } finally {
@@ -929,6 +945,7 @@ export function SaxoReadOnlyPanel({
     setPositionCoverage("unknown");
     setOrderCoverage("unknown");
     setIsLoading(true);
+    setPositionFetchPhase("fetching");
     setCurrentPricePreviewMessage("");
     const requestRevision = ++spreadRequest.current;
     setSpreadRequestRevision(requestRevision);
@@ -956,7 +973,9 @@ export function SaxoReadOnlyPanel({
         setPositions(positionsResponse.positions.map((position) => ({ ...position, environment: positionsResponse.environment })));
         setPositionsFetchedAt(positionsResponse.fetchedAt);
         setPositionCoverage(positionsResponse.coverage?.status ?? "partial");
+        setPositionFetchPhase("ready");
       } catch (error) {
+        setPositionFetchPhase("failed");
         failures.push(`建玉: ${error instanceof Error ? error.message : "失敗"}`);
       }
       try {
@@ -1252,19 +1271,19 @@ export function SaxoReadOnlyPanel({
               onEnablePersistence={enablePersistence}
             />
             {localApiDown ? (
-              <LocalApiDownCard
+              <div id="saxo-connection-entry" tabIndex={-1}><LocalApiDownCard
                 isLoading={isLoading}
                 onRefreshStatus={refreshLocalApiStartupStatus}
                 onCopyCommand={copyLocalApiStartCommand}
                 onOpenDiagnostics={() => setShowConnectionDetails(true)}
-              />
+              /></div>
             ) : connectionState !== "connected" ? (
               <div className="rounded-md border border-amber-200 bg-amber-50 p-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <p className="text-sm font-semibold text-amber-900">
                     SaxoローカルAPIは起動しています。Saxo公式ログインでLIVE接続してください。
                   </p>
-                  <button className="inline-flex items-center gap-1 rounded-md bg-slate-900 px-3 py-2 text-sm font-bold text-white disabled:opacity-40" onClick={beginSaxoAuth} disabled={isLoading}>
+                  <button id="saxo-connection-entry" className="inline-flex items-center gap-1 rounded-md bg-slate-900 px-3 py-2 text-sm font-bold text-white disabled:opacity-40" onClick={beginSaxoAuth} disabled={isLoading}>
                     <Cable size={15} />
                     {connectionState === "reconnect_required" ? "Saxo再接続" : "Saxo接続"}
                   </button>
@@ -1330,8 +1349,8 @@ export function SaxoReadOnlyPanel({
               <SpreadStrategyCandidates candidates={spreadCandidates} ledger={strategyLedger ?? emptyStrategyLedger()} simulations={simulations} onCommit={onCommitSpread} />
             </div> : null}
             {onCommitSpread && spreadIssues.length ? <section id={spreadCandidates.length ? undefined : "saxo-spread-candidates"} aria-label="スプレッドにまとめなかった明細" className="rounded border border-amber-200 bg-amber-50 p-3 text-sm">
-              <h3 className="font-bold">一部の明細は、新しいスプレッドにまとめていません</h3>
-              <p className="mt-1 text-xs">現在の保有分を特定できないためです。元の明細は残しています。重複を削除したり、数量を書き換えたりする必要はありません。</p>
+              <h3 className="font-bold">新規スプレッド追加の判定待ち</h3>
+              <p className="mt-1 text-xs">{spreadIssues.some(issue => issue.code === "opening_identity") ? "開始約定の識別情報が不足または一致しないため、新規追加は行いません。" : "約定・商品情報の取得または照合が未完了のため、新規追加は行いません。"}現在保有の表示と保存済み建玉の閲覧・管理は利用できます。新規追加を行う場合に下の不足情報を確認してください。元の明細は残しています。既存記録も保持します。</p>
               <ul className="mt-2 list-disc space-y-1 pl-5 text-xs">{spreadIssues.map(issue => <li key={`${issue.code}:${issue.label}`}>{issue.label}: {issue.reason}</li>)}</ul>
             </section> : null}
             {onConfirmCompositeCorrection && compositeCorrectionCandidates.length ? <section className="rounded border border-amber-300 bg-amber-50 p-3 text-sm" aria-label="既存複合建玉の確認候補">
@@ -2176,7 +2195,7 @@ function SaxoMainActions({
           <button className="rounded-md border border-slate-300 bg-white px-3 py-2 text-xs font-bold text-slate-800 disabled:cursor-not-allowed disabled:opacity-40" onClick={onLoadSnapshots} disabled={isLoading || localApiDown}>
             残高だけ取得
           </button>
-          <button className="rounded-md border border-slate-300 bg-white px-3 py-2 text-xs font-bold text-slate-800 disabled:cursor-not-allowed disabled:opacity-40" onClick={onLoadPositions} disabled={isLoading || localApiDown}>
+          <button id="saxo-fetch-positions" className="rounded-md border border-slate-300 bg-white px-3 py-2 text-xs font-bold text-slate-800 disabled:cursor-not-allowed disabled:opacity-40" onClick={onLoadPositions} disabled={isLoading || localApiDown}>
             建玉だけ取得
           </button>
           <button className="rounded-md border border-slate-300 bg-white px-3 py-2 text-xs font-bold text-slate-800 disabled:cursor-not-allowed disabled:opacity-40" onClick={onLoadOrders} disabled={isLoading || localApiDown}>
@@ -5462,6 +5481,8 @@ export function createReflectionSummary({
   const nextActionDetail = primaryAction?.kind === "fetch" ? "まだ取得していない情報があります。まとめて取得してから確認してください。"
     : primaryAction?.kind === "stock_observation" ? "まず現在保有を表示します。残高更新や過去の取得記録の確認は別の操作です。取得経緯は保留できます。"
     : primaryAction?.kind === "account" && primaryAction.target === "snapshot" ? "次は口座残高の差分を確認してください。保存するまでは残高は変わりません。"
+    : spreadIssues.length > 0
+    ? `新規スプレッド追加の判定待ち${spreadIssues.length}件。現在保有の表示と保存済み建玉の閲覧・管理は利用できます。新規追加する場合に不足情報を確認してください。`
     : spreadCandidates.length > 0
     ? `次は2脚戦略候補を確認: 2脚の取得済み約定と費用を確認してから、1つの戦略として反映します。`
     : hasNewPositionCandidates
@@ -5483,7 +5504,7 @@ export function createReflectionSummary({
           ? "未取得"
           : stockTransferCandidateRows.length > 0
             ? `現在保有の観測${optionalStocks.length}件（取得経緯は保留可）${pendingStockTransferCandidateRows.length ? ` / 現物の照合待ち${pendingStockTransferCandidateRows.length}件` : ""}${regularPositionRows.length ? ` / 通常建玉候補${regularPositionRows.length}件` : ""}`
-            : `新規${newPositions}件 / 2脚戦略候補${spreadRequiredCount}件 / 既存候補${matchedPositions}件 / 要確認${unknownPositions}件${spreadIssues.length ? ` / 取込停止${spreadIssues.length}件` : ""}`,
+            : `新規${newPositions}件 / 2脚戦略候補${spreadRequiredCount}件 / 既存候補${matchedPositions}件 / 要確認${unknownPositions}件${spreadIssues.length ? ` / 新規スプレッド追加の判定待ち${spreadIssues.length}件` : ""}`,
       actionable: positionActionable,
       actionLabel: hasNewPositionCandidates
         ? "建玉候補を確認して反映"

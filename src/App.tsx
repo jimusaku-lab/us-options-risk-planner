@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { hasVerifiedSaxoTransferEvidence } from "@/domain/saxoStockTransferEvidence";
 import { isValidCalendarDate } from "@/domain/syntheticPositionDates";
 import { BarChart3, ChevronUp, Database, Download, FileJson, HelpCircle, JapaneseYen, ListChecks, Plus, TrendingUp, Upload } from "lucide-react";
@@ -284,7 +284,13 @@ export default function App() {
   const [closeDecisionSectionOpen, setCloseDecisionSectionOpen] = useState(false);
   const [saxoOrderCandidates, setSaxoOrderCandidates] = useState<SaxoApiOrderSnapshot[]>([]);
   const [saxoPositionCandidates, setSaxoPositionCandidates] = useState<SaxoApiPositionSnapshot[]>([]);
-  const [holdingObservation, setHoldingObservation] = useState<{ positions: SaxoApiPositionSnapshot[]; coverage: "complete" | "partial" | "unknown"; connected: boolean }>({ positions: [], coverage: "unknown", connected: false });
+  const [holdingObservation, setHoldingObservation] = useState<{ positions: SaxoApiPositionSnapshot[]; coverage: "complete" | "partial" | "unknown"; connected: boolean; phase: string; revision: number }>({ positions: [], coverage: "unknown", connected: false, phase: "checking", revision: 0 });
+  const holdingObservationRef = useRef(holdingObservation);
+  const updateHoldingObservation = useCallback((next: Omit<typeof holdingObservation, "revision">) => {
+    const revised = { ...next, revision: holdingObservationRef.current.revision + 1 };
+    holdingObservationRef.current = revised; setHoldingObservation(revised);
+  }, []);
+  const [holdingEntryRequest, setHoldingEntryRequest] = useState(0);
   const [saxoHistoryCandidates, setSaxoHistoryCandidates] = useState<SaxoHistoryDiscoveryItem[]>([]);
   const [saxoHasPendingReflection, setSaxoHasPendingReflection] = useState(true);
   // OAuth returns to the application with a one-shot UI marker.  The marker is
@@ -295,7 +301,7 @@ export default function App() {
   );
   const [isSaxoDetailOpen, setIsSaxoDetailOpen] = useState(() => oauthReturnPending);
   const [keepSaxoHistoryView, setKeepSaxoHistoryView] = useState(false);
-  const [wheelFocusRequest, setWheelFocusRequest] = useState<{ ticker?: string; stockIdentity?: string; requestId: number } | null>(null);
+  const [wheelFocusRequest, setWheelFocusRequest] = useState<{ ticker?: string; stockIdentity?: string; cycleId?: string; requestId: number } | null>(null);
   const [sameDayUsdJpyQuote, setSameDayUsdJpyQuote] = useState<FxQuote | null>(null);
   const [saxoHistoryFetchState, setSaxoHistoryFetchState] = useState<OpeningHistoryFetchState>("not_fetched");
   const [bulkOptionPricePreview, setBulkOptionPricePreview] = useState<CurrentOptionPricePreviewRow[] | null>(null);
@@ -334,6 +340,7 @@ export default function App() {
     applySimulationBatch,
     replaceWorkspaceData,
     createWheelCycleFromSimulation,
+    registerCurrentStockWheel,
     createStockTransferFromSimulation,
     createCoveredCallDraftFromWheelCycle,
     linkCoveredCallToWheelCycle,
@@ -821,6 +828,23 @@ export default function App() {
     setJournalFocusSimulationId(null);
     setPositionFocusSimulationId(null);
     setWheelFocusRequest({ stockIdentity: identity, requestId: Date.now() + Math.random() });
+  };
+  const openRegisteredWheelCycle = (cycleId: string) => {
+    setActiveView("positions"); setIsEditorOpen(false); setJournalFocusSimulationId(null); setPositionFocusSimulationId(null);
+    setWheelFocusRequest({cycleId, requestId: Date.now() + Math.random()});
+  };
+  const registerObservedStock = (reviewed: SaxoApiPositionSnapshot, revision: number) => {
+    const current = holdingObservationRef.current;
+    if (current.revision !== revision) return {ok:false, reason:"取得結果が更新されました。現在保有をもう一度確認してください。"};
+    const matches = current.positions.filter(p => p.environment === reviewed.environment && p.accountKey === reviewed.accountKey && p.uic === reviewed.uic && p.positionId === reviewed.positionId);
+    if (matches.length !== 1 || JSON.stringify(matches[0]) !== JSON.stringify(reviewed)) return {ok:false, reason:"現在建玉が更新されました。もう一度確認してください。"};
+    const result = registerCurrentStockWheel(matches[0], current.positions, current.coverage, current.connected);
+    if (result.ok && result.cycleId) setWheelFocusRequest({cycleId:result.cycleId, requestId:Date.now()+Math.random()});
+    return result;
+  };
+  const openHoldingEntry = () => {
+    setActiveView("positions"); setIsEditorOpen(false); setJournalFocusSimulationId(null); setPositionFocusSimulationId(null);
+    setIsSaxoDetailOpen(true); setHoldingEntryRequest(value => value + 1);
   };
   const createCoveredCallFromWheelCycle = (cycleId: string) => {
     const simulationId = createCoveredCallDraftFromWheelCycle(cycleId);
@@ -2108,7 +2132,8 @@ export default function App() {
     onApplyAccountState: updateAccountState,
     onOrdersChange: setSaxoOrderCandidates,
     onPositionsChange: setSaxoPositionCandidates,
-    onHoldingObservationChange: setHoldingObservation,
+    onHoldingObservationChange: updateHoldingObservation,
+    holdingEntryRequest,
     onHistoryCandidatesChange: setSaxoHistoryCandidates,
     onHistoryFetchStateChange: setSaxoHistoryFetchState,
     onCreateHistoryDraft: applySaxoHistoryDraftToSelectedSimulation,
@@ -2219,6 +2244,10 @@ export default function App() {
             <>
               <Dashboard
                 simulations={simulations}
+                holdingObservation={holdingObservation}
+                onOpenStockObservation={openStockObservation}
+                onOpenWheelCycle={openRegisteredWheelCycle}
+                onOpenHoldingConnection={openHoldingEntry}
                 stockTransfers={stockTransfers}
                 wheelCycles={wheelCycles}
                 selectedId=""
@@ -2328,6 +2357,8 @@ export default function App() {
               {activeWorkspace === "live" ? (
                 <WheelPanel
                   observation={holdingObservation}
+                  onRegisterCurrentStock={registerObservedStock}
+                  onOpenWheelCycle={openRegisteredWheelCycle}
                   onReviewAcquisition={id => { const item = simulations.find(simulation => simulation.id === id); const task = item && getWorkflowTasks(item)[0]; if (task) goToWorkflowTask(id, task); }}
                   cycles={wheelCycles}
                   events={wheelEvents}
@@ -2510,6 +2541,10 @@ export default function App() {
           <>
               <Dashboard
                 simulations={simulations}
+                holdingObservation={holdingObservation}
+                onOpenStockObservation={openStockObservation}
+                onOpenWheelCycle={openRegisteredWheelCycle}
+                onOpenHoldingConnection={openHoldingEntry}
                 stockTransfers={stockTransfers}
                 wheelCycles={wheelCycles}
                 selectedId={selected.id}
@@ -2613,6 +2648,7 @@ export default function App() {
                 externalQuoteModeLabel={externalQuoteModeLabel}
                 onChange={upsertSimulation}
                 onConfirmSaxoAcquisition={(expected, next) => useOptionsStore.getState().commitSaxoAcquisition(activeWorkspace, expected, next)}
+                onConfirmOwnerAcquisition={(expected, next) => useOptionsStore.getState().commitSaxoAcquisition(activeWorkspace, expected, next, "owner_confirmed")}
                 saxoHistoryCandidates={saxoHistoryCandidates}
                 saxoOrders={saxoOrderCandidates}
                 onDiscardDraft={(id) => {
@@ -2632,7 +2668,11 @@ export default function App() {
                   setIsEditorOpen(false);
                   setJournalFocusSimulationId(null);
                   if (selectedStockTransfer) {
-                    openWheelManagement(selected.ticker);
+                    const matches = wheelCycles.filter(cycle => cycle.ticker.toUpperCase() === selected.ticker.toUpperCase() &&
+                      cycle.currentAccountCode === "N" && cycle.currentPhase === "n_stock_holding" &&
+                      cycle.openingStockBalance?.source === "saxo_current_position" && cycle.currentShares === selectedStockTransfer.shares);
+                    if (matches.length === 1) openRegisteredWheelCycle(matches[0].id);
+                    else openWheelManagement(selected.ticker);
                     setQuoteStatus("P→N株式移管は記録済みです。現在はN口座で株式保有中です。N口座ホイールを確認し、JSONバックアップを保存してください。");
                   }
                 }}
@@ -3084,10 +3124,12 @@ export default function App() {
               <CollapsibleSection
                 title={compactCoveredCallMode ? "ホイール管理詳細" : undefined}
                 subtitle={compactCoveredCallMode ? "主判断後、ホイール状態を確認する場合に開きます。" : undefined}
-                collapsed={compactCoveredCallMode && !wheelFocusRequest?.stockIdentity}
+                collapsed={compactCoveredCallMode && !wheelFocusRequest?.stockIdentity && !wheelFocusRequest?.cycleId}
               >
                 <WheelPanel
                   observation={holdingObservation}
+                  onRegisterCurrentStock={registerObservedStock}
+                  onOpenWheelCycle={openRegisteredWheelCycle}
                   onReviewAcquisition={id => { const item = simulations.find(simulation => simulation.id === id); const task = item && getWorkflowTasks(item)[0]; if (task) goToWorkflowTask(id, task); }}
                   cycles={wheelCycles}
                   events={wheelEvents}
@@ -3103,6 +3145,7 @@ export default function App() {
                       : () => createWheelCycleFromSimulation(selected)
                   }
                   selectedTransferRecorded={selectedStockTransferRecorded}
+                  selectedPendingAcquisition={isPendingSaxoStockAcquisition(selected)}
                   onCreateTransferFromSelected={canCreateStockTransferFromSelected ? () => createStockTransferFromSimulation(selected) : undefined}
                   onCreateCoveredCallFromCycle={(cycle) => createCoveredCallFromWheelCycle(cycle.id)}
                 />

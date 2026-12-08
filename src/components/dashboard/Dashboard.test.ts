@@ -3,6 +3,7 @@ import { createElement } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { TradeSimulation } from "@/types/domain";
 import type { AccountInputs } from "@/store/useOptionsStore";
+import type { SaxoApiPositionSnapshot } from "@/features/saxo/saxoAccountSync";
 import { getSimulationTickerDisplayLabel } from "./Dashboard";
 import { Dashboard } from "./Dashboard";
 import { BasisMetric } from "./PositionBasisCard";
@@ -76,6 +77,57 @@ afterEach(() => {
   cleanup();
 });
 
+it("opens the matched registered holding directly without requesting registration", () => {
+ const p={id:"a",positionId:"p",accountKey:"a",accountAssignment:"N",environment:"live",kind:"stock",assetType:"Stock",side:"long",symbol:"TEST",stockIdentityStatus:"verified",uic:1,currency:"USD",quantity:100,averageOpenPrice:50,fetchedAt:"2026-01-01T00:00:00Z",missingFields:[]} as SaxoApiPositionSnapshot;
+ const c={id:"cycle",ticker:"TEST",currentAccountCode:"N",currentPhase:"n_stock_holding",currentShares:100,averageCostUSD:50,openingStockBalance:{source:"saxo_current_position",environment:"live",accountKey:"a",uic:1,positionId:"p",observedAt:"2026-01-01T00:00:00Z",registeredAt:"2026-01-01T01:00:00Z",shares:100,averageCostUSD:50,priorHistory:"unreconciled"}} as import("@/types/domain").WheelCycle;
+ const open=vi.fn(),observe=vi.fn();render(createElement(Dashboard,{simulations:[],wheelCycles:[c],selectedId:"",onSelect:vi.fn(),onEdit:vi.fn(),onDelete:vi.fn(),workspace:"live",accountInputs,historyOpen:false,onHistoryOpenChange:vi.fn(),holdingObservation:{positions:[p],coverage:"complete",connected:true,phase:"complete"},onOpenWheelCycle:open,onOpenStockObservation:observe}));
+ const summary=screen.getByText("現在保有の照合・取得（必要な場合だけ開く）");expect(summary.closest("details")).not.toHaveAttribute("open");fireEvent.click(summary);
+ expect(screen.getByText(/ホイール管理に登録済み/)).toBeInTheDocument();fireEvent.click(screen.getByRole("button",{name:"TESTのホイール管理を開く（N口座）"}));expect(open).toHaveBeenCalledWith("cycle");expect(observe).not.toHaveBeenCalled();
+ expect(screen.getByText("過去の取得経緯（未照合）").closest("details")).not.toHaveAttribute("open");
+});
+
+it("shows the observed timestamp in Japan time without changing the source", () => {
+  const position = {id:"anonymous",positionId:"anonymous",kind:"stock",side:"long",accountKey:"anonymous",accountAssignment:"N",symbol:"AAA",uic:1,environment:"live",quantity:10,stockIdentityStatus:"verified",fetchedAt:"2026-01-02T00:00:00Z",missingFields:[]} as SaxoApiPositionSnapshot;
+  const props = {simulations:[],selectedId:"",onSelect:vi.fn(),onEdit:vi.fn(),onDelete:vi.fn(),workspace:"live" as const,accountInputs,historyOpen:false,onHistoryOpenChange:vi.fn(),holdingObservation:{positions:[position],coverage:"complete" as const,connected:true,phase:"complete"}};
+  const {rerender} = render(createElement(Dashboard, props));
+  expect(screen.getByText("Saxo取得日時: 2026/01/02 09:00:00（日本時間）")).toBeInTheDocument();
+  expect(position.fetchedAt).toBe("2026-01-02T00:00:00Z");
+  rerender(createElement(Dashboard, {...props,holdingObservation:{...props.holdingObservation,positions:[{...position,fetchedAt:"invalid"}]}}));
+  expect(screen.getByText("Saxo取得日時: 未確認")).toBeInTheDocument();
+});
+
+it("distinguishes disconnected, failed and partial holdings from a confirmed empty result", () => {
+  const open = vi.fn();
+  const props = { simulations: [], selectedId: "", onSelect: vi.fn(), onEdit: vi.fn(), onDelete: vi.fn(), workspace: "live" as const, accountInputs, historyOpen: false, onHistoryOpenChange: vi.fn(), onOpenHoldingConnection: open };
+  const { rerender } = render(createElement(Dashboard, { ...props, holdingObservation: { positions: [], coverage: "unknown", connected: false, phase: "disconnected" } }));
+  fireEvent.click(screen.getByText("現在保有の照合・取得（必要な場合だけ開く）"));
+  expect(screen.getByText(/Saxo未接続のため/)).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Saxoの接続・診断を開く" }));
+  expect(open).toHaveBeenCalledTimes(1);
+  rerender(createElement(Dashboard, { ...props, holdingObservation: { positions: [], coverage: "unknown", connected: false, phase: "failed" } }));
+  expect(screen.getByText(/取得できませんでした/)).toBeInTheDocument();
+  rerender(createElement(Dashboard, { ...props, holdingObservation: { positions: [], coverage: "partial", connected: true, phase: "partial" } }));
+  expect(screen.getByText(/取得は一部のみ/)).toBeInTheDocument();
+});
+
+it("keeps holdings collapsed after the position list without fetching on open", () => {
+  const open=vi.fn();
+  render(createElement(Dashboard,{simulations:[createSimulation()],selectedId:"",onSelect:vi.fn(),onEdit:vi.fn(),onDelete:vi.fn(),workspace:"live",accountInputs,historyOpen:false,onHistoryOpenChange:vi.fn(),holdingObservation:{positions:[],coverage:"unknown",connected:false,phase:"disconnected"},onOpenHoldingConnection:open}));
+  const region=screen.getByRole("region",{name:/建玉一覧/});
+  const details=screen.getByText("現在保有の照合・取得（必要な場合だけ開く）").closest("details")!;
+  expect(details).not.toHaveAttribute("open");
+  expect(region.compareDocumentPosition(details) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  fireEvent.click(details.querySelector("summary")!);
+  expect(details).toHaveAttribute("open");expect(open).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button",{name:"Saxoの接続・診断を開く"}));expect(open).toHaveBeenCalledTimes(1);
+});
+
+it("places the account column in a bounded horizontally scrollable table", () => {
+  render(createElement(Dashboard, { simulations: [createSimulation()], selectedId: "", onSelect: vi.fn(), onEdit: vi.fn(), onDelete: vi.fn(), workspace: "live", accountInputs, historyOpen: false, onHistoryOpenChange: vi.fn() }));
+  const region = screen.getByRole("region", { name: /建玉一覧/ });
+  expect(region.querySelector("table")).toHaveClass("min-w-[1365px]");
+  expect(region.querySelectorAll("col")[2]).toHaveStyle({ width: "120px" });
+});
 it("omits reason and rateReason only in compact metrics while preserving the detailed calculation evidence", () => {
  const missing = { basis: "reference" as const, kind: "missing" as const, currency: "USD" as const, evaluatedLegIds: ["leg"], reason: "価格の不足理由" };
  const {rerender} = render(createElement(BasisMetric, {result: missing, compact: true}));

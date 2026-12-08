@@ -1,6 +1,9 @@
 import { create } from "zustand";
 import { commitStrategyImport as commitStrategyLedgerImport, emptyStrategyLedger, materializeStrategyEntries, mergeStrategyViewUpdates, projectStrategyWorkspace, strategyContractState, strategyViewKey, type PreparedStrategyImport, type StrategyLedger } from "@/domain/strategyLedger";
 import { getSaxoHistoryStableKey } from "@/features/saxo/saxoAccountSync";
+import type { SaxoApiPositionSnapshot } from "@/features/saxo/saxoAccountSync";
+import { resolveCurrentStockWheel } from "@/domain/currentStockWheel";
+import { ownerConfirmedAssignment } from "@/domain/ownerAssignment";
 import { classifyVerticalSpreadLegs, getVerticalSpreadDefinition } from "@/domain/verticalSpread";
 import type {
   AccountCashAdjustment,
@@ -110,7 +113,8 @@ type OptionsStore = {
   updateAccountState: (accountCode: SaxoAccountCode, accountInputs: Partial<AccountState>) => void;
   applyAccountCashAdjustment: (adjustment: AccountCashAdjustment) => void;
   upsertSimulation: (simulation: TradeSimulation) => void;
-  commitSaxoAcquisition: (workspace: WorkspaceMode, expected: TradeSimulation, next: TradeSimulation) => { ok: boolean; reason?: string };
+  commitSaxoAcquisition: (workspace: WorkspaceMode, expected: TradeSimulation, next: TradeSimulation, mode?: "owner_confirmed") => { ok: boolean; reason?: string };
+  registerCurrentStockWheel: (position: SaxoApiPositionSnapshot, positions: SaxoApiPositionSnapshot[], coverage: string, connected: boolean) => {ok:boolean; cycleId?:string; reason?:string; existing?:boolean};
   commitSaxoSyntheticPosition: (workspace: WorkspaceMode, next: TradeSimulation) => { ok: boolean; reason?: string };
   commitSaxoSyntheticReview: (workspace: WorkspaceMode, expected: TradeSimulation, next: TradeSimulation) => { ok: boolean; reason?: string };
   /** One persistence transaction for read-only current-price previews. */
@@ -349,6 +353,7 @@ function normalizeWheelCycle(cycle: LegacyWheelCycle): WheelCycle {
     closedAt: cycle.closedAt,
     memo: cycle.memo,
     reconciliationVersion: cycle.reconciliationVersion,
+    openingStockBalance: cycle.openingStockBalance,
   };
 }
 
@@ -1222,17 +1227,66 @@ export const useOptionsStore = create<OptionsStore>((set, get) => ({
     return { ok: true };
   },
   commitSaxoSyntheticReview: (workspace, expected, next) => get().commitSaxoAcquisition(workspace, expected, normalizeSimulation(next, workspace)),
-  commitSaxoAcquisition: (workspace, expected, next) => {
+  registerCurrentStockWheel: (position, positions, coverage, connected) => {
+    const state=get();
+    if (state.activeWorkspace !== "live") return {ok:false,reason:"REALワークスペースで確認してください。"};
+    const resolved=resolveCurrentStockWheel(position,positions,coverage,connected,state.wheelCyclesByWorkspace.live);
+    if (resolved.kind==="blocked") return {ok:false,reason:resolved.reason};
+    if (resolved.kind==="existing") return {ok:true,cycleId:resolved.cycleId,existing:true};
+    const snapshot=state.wheelCyclesByWorkspace;
+    let persisted: string | null;
+    try {
+      if (window.localStorage.getItem("us-options-active-workspace") !== JSON.stringify("live")) return {ok:false,reason:"ワークスペースが変更されました。再確認してください。"};
+      persisted=window.localStorage.getItem(WHEEL_KEY);
+      const parsed=persisted===null ? {demo:[],live:[]} : JSON.parse(persisted);
+      if (JSON.stringify(parsed)!==JSON.stringify(snapshot)) return {ok:false,reason:"保存済みホイールが別の画面で変更されました。再確認してください。"};
+      const checkpointKey="us-options-wheel-opening-checkpoint-v1";
+      const existing=window.localStorage.getItem(checkpointKey);
+      const checkpoints=existing===null?[]:JSON.parse(existing);
+      if (!Array.isArray(checkpoints)) return {ok:false,reason:"保全記録を確認できません。保存しません。"};
+      const next=JSON.stringify([...checkpoints,{version:1,workspace:"live",createdAt:new Date().toISOString(),wheelPresent:persisted!==null,wheelRaw:persisted,wheelEnvelope:parsed}]);
+      window.localStorage.setItem(checkpointKey,next);
+      if(window.localStorage.getItem(checkpointKey)!==next) return {ok:false,reason:"保存前の保全を確認できません。"};
+      if (window.localStorage.getItem(WHEEL_KEY)!==persisted || window.localStorage.getItem("us-options-active-workspace")!==JSON.stringify("live") || get().activeWorkspace!=="live" || JSON.stringify(get().wheelCyclesByWorkspace)!==JSON.stringify(snapshot)) return {ok:false,reason:"保全中に記録が変更されました。再確認してください。"};
+    } catch { return {ok:false,reason:"保存前の保全に失敗しました。変更していません。"}; }
+    const registeredAt=new Date().toISOString(), id=`wheel-current-${crypto.randomUUID()}`;
+    const cycle:WheelCycle={id,ticker:position.symbol!.trim().toUpperCase(),primaryAccountCode:"N",currentPhase:"n_stock_holding",currentAccountCode:"N",currentShares:position.quantity!,averageCostUSD:position.averageOpenPrice!,usdCashImpact:0,cumulativePremiumUSD:0,cumulativeStockRealizedPnlUSD:0,cumulativeFeesUSD:0,cumulativeTotalPnlUSD:0,eventIds:[],linkedSimulationIds:[],openedAt:formatLocalDate(),openingStockBalance:{source:"saxo_current_position",environment:"live",accountKey:position.accountKey!,uic:position.uic!,positionId:position.positionId!,observedAt:position.fetchedAt!,registeredAt,shares:position.quantity!,averageCostUSD:position.averageOpenPrice!,priorHistory:"unreconciled"}};
+    const wheelCyclesByWorkspace={...snapshot,live:[cycle,...snapshot.live]};
+    try {window.localStorage.setItem(WHEEL_KEY,JSON.stringify(wheelCyclesByWorkspace));} catch {return {ok:false,reason:"管理記録の保存に失敗しました。変更していません。"};}
+    set({wheelCyclesByWorkspace,wheelCycles:wheelCyclesByWorkspace.live});
+    return {ok:true,cycleId:id};
+  },
+  commitSaxoAcquisition: (workspace, expected, next, mode) => {
     const state = get();
     const displayed = state.simulations.find(item => item.id === expected.id);
     if (state.activeWorkspace !== workspace || !displayed || JSON.stringify(displayed) !== JSON.stringify(expected) || next.id !== expected.id) return { ok: false, reason: "対象が更新されました。もう一度確認してください。" };
     const current = state.simulationsByWorkspace[workspace];
     if (!current.some(item => item.id === expected.id)) return { ok: false, reason: "対象が見つかりません。" };
+    let persisted: string | null;
     try {
-      const persisted = window.localStorage.getItem(SIMULATIONS_KEY);
+      persisted = window.localStorage.getItem(SIMULATIONS_KEY);
       const envelope = JSON.stringify(packStrategyEnvelope(state.simulationsByWorkspace, state.strategyLedgersByWorkspace));
       if (!persisted || JSON.stringify(JSON.parse(persisted)) !== envelope) return { ok: false, reason: "保存データが別の画面で更新されたか、現在の表示と一致しません。再確認してください。" };
     } catch { return { ok: false, reason: "保存データを確認できません。確認待ちのままです。" }; }
+    if (mode === "owner_confirmed") {
+      const allowed = ownerConfirmedAssignment(expected);
+      if (workspace !== "live" || !allowed || JSON.stringify(allowed) !== JSON.stringify(next)) return { ok: false, reason: "取得記録の内容や口座に不足・不一致があります。変更していません。" };
+      try {
+        if (window.localStorage.getItem("us-options-active-workspace") !== JSON.stringify("live")) return { ok: false, reason: "作業対象の口座表示が変更されました。保存していません。" };
+        const key = "us-options-owner-assignment-checkpoint-v1";
+        const raw = window.localStorage.getItem(key);
+        const checkpoints = raw === null ? [] : JSON.parse(raw);
+        if (!Array.isArray(checkpoints)) return { ok: false, reason: "保存前の保全記録を確認できません。" };
+        const backup = JSON.stringify([...checkpoints, { version: 1, workspace, createdAt: new Date().toISOString(), simulationsRaw: persisted }]);
+        window.localStorage.setItem(key, backup);
+        if (window.localStorage.getItem(key) !== backup || window.localStorage.getItem(SIMULATIONS_KEY) !== persisted ||
+            window.localStorage.getItem("us-options-active-workspace") !== JSON.stringify("live") ||
+            get().activeWorkspace !== workspace || JSON.stringify(get().simulationsByWorkspace) !== JSON.stringify(state.simulationsByWorkspace) ||
+            JSON.stringify(get().strategyLedgersByWorkspace) !== JSON.stringify(state.strategyLedgersByWorkspace)) {
+          return { ok: false, reason: "保全中に記録が変更されました。保存していません。" };
+        }
+      } catch { return { ok: false, reason: "保存前の保全に失敗しました。確認待ちのままです。" }; }
+    }
     const sourceSafe = mergeStrategyViewUpdates(current, [next], state.strategyLedgersByWorkspace[workspace]).find(item => item.id === next.id);
     if (!sourceSafe) return { ok: false, reason: "対象を安全に保存できません。" };
     const simulations = current.map(item => item.id === next.id ? sourceSafe : item);

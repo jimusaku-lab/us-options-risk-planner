@@ -7,6 +7,13 @@ import { formatJPY, formatUSD } from "@/lib/format";
 import { projectHoldings, stockObservationIdentity, type HoldingsCoverage } from "@/domain/holdingsProjection";
 import type { SaxoApiPositionSnapshot } from "@/features/saxo/saxoAccountSync";
 import { PendingAcquisitionCard } from "./PendingAcquisitionCard";
+import { resolveCurrentStockWheel } from "@/domain/currentStockWheel";
+import { findRegisteredHolding } from "./registeredHoldingView";
+
+function formatObservationTime(value?: string): string {
+  if (!value || !/(?:Z|[+-]\d{2}:\d{2})$/i.test(value) || !Number.isFinite(Date.parse(value))) return "未確認";
+  return `${new Intl.DateTimeFormat("ja-JP", {timeZone: "Asia/Tokyo", year:"numeric", month:"2-digit", day:"2-digit", hour:"2-digit", minute:"2-digit", second:"2-digit", hourCycle:"h23"}).format(new Date(value))}（日本時間）`;
+}
 
 const phaseLabels: Record<WheelPhase, string> = {
   n_cash: "N現金待機",
@@ -22,6 +29,7 @@ const phaseLabels: Record<WheelPhase, string> = {
 
 const nRoute: WheelPhase[] = ["n_cash", "n_short_put", "n_stock_holding", "n_covered_call", "n_called_away"];
 const pRoute: WheelPhase[] = ["p_short_put", "p_assigned_stock", "p_to_n_transfer_pending", "n_stock_holding", "n_covered_call"];
+const observedValue = (value: number | undefined, unit: string | undefined) => typeof value === "number" && Number.isFinite(value) ? `${value.toLocaleString("en-US")} ${unit ?? "通貨未確認"}` : "未取得";
 
 export function WheelPanel({
   cycles,
@@ -29,43 +37,55 @@ export function WheelPanel({
   stockTransfers = [],
   simulations = [],
   stockEvaluationsByCycleId = {},
-  observation,
-  onReviewAcquisition,
   focusRequest,
   onCreateFromSelected,
   onCreateTransferFromSelected,
   onCreateCoveredCallFromCycle,
   selectedTransferRecorded,
+  observation,
+  onReviewAcquisition,
+  selectedPendingAcquisition,
+  onRegisterCurrentStock,
+  onOpenWheelCycle,
 }: {
   cycles: WheelCycle[];
   events?: WheelEvent[];
   stockTransfers?: StockTransferEvent[];
   simulations?: TradeSimulation[];
   stockEvaluationsByCycleId?: Record<string, StockHoldingEvaluation>;
-  observation?: { positions: SaxoApiPositionSnapshot[]; coverage: HoldingsCoverage; connected: boolean };
-  onReviewAcquisition?: (id: string) => void;
-  focusRequest?: { ticker?: string; stockIdentity?: string; requestId: number } | null;
+  focusRequest?: { ticker?: string; stockIdentity?: string; cycleId?: string; requestId: number } | null;
   onCreateFromSelected?: () => void;
   onCreateTransferFromSelected?: () => void;
   onCreateCoveredCallFromCycle?: (cycle: WheelCycle) => void;
   selectedTransferRecorded?: boolean;
+  observation?: { positions: SaxoApiPositionSnapshot[]; coverage: HoldingsCoverage; connected: boolean; revision?:number };
+  onReviewAcquisition?: (id:string)=>void;
+  selectedPendingAcquisition?: boolean;
+  onRegisterCurrentStock?: (position: SaxoApiPositionSnapshot, revision:number) => {ok:boolean;cycleId?:string;reason?:string;existing?:boolean};
+  onOpenWheelCycle?: (cycleId:string) => void;
 }) {
   const [isOpen, setIsOpen] = useState(false);
   const [highlightedTicker, setHighlightedTicker] = useState("");
   const sectionRef = useRef<HTMLElement | null>(null);
   const observationRefs = useRef(new Map<string, HTMLElement>());
+  const cycleRefs = useRef(new Map<string, HTMLElement>());
+  const [reviewStock, setReviewStock] = useState<{position:SaxoApiPositionSnapshot;revision:number} | null>(null);
+  const [registerMessage, setRegisterMessage] = useState("");
   const hasCycles = cycles.length > 0;
-  const holdings = projectHoldings(simulations, observation?.positions ?? [], observation?.coverage ?? "unknown", observation?.connected ?? false);
-  const observedValue = (value: number | undefined, unit?: string) => typeof value === "number" && Number.isFinite(value) ? `${value.toLocaleString("en-US")} ${unit || "通貨未確認"}` : "未確認";
+  const currentCycles = cycles.filter(cycle => !cycle.closedAt && (cycle.currentShares > 0 || cycle.currentPhase === "n_short_put" || cycle.currentPhase === "n_covered_call"));
+  const historicalCycleCount = cycles.length - currentCycles.length;
+  const holdings = projectHoldings(simulations,observation?.positions ?? [],observation?.coverage ?? "unknown",observation?.connected ?? false);
   useEffect(() => {
     if (!focusRequest) return;
     setIsOpen(true);
     const ticker = focusRequest.ticker?.toUpperCase() ?? "";
     setHighlightedTicker(ticker);
     window.setTimeout(() => {
-      const target = focusRequest.stockIdentity ? observationRefs.current.get(focusRequest.stockIdentity) : sectionRef.current;
-      target?.scrollIntoView({ behavior: focusRequest.stockIdentity ? "auto" : "smooth", block: focusRequest.stockIdentity ? "center" : "start" });
-      target?.focus({ preventScroll: true });
+      if (focusRequest.cycleId) {
+        const target=cycleRefs.current.get(focusRequest.cycleId);target?.scrollIntoView({behavior:"auto",block:"center"});target?.focus({preventScroll:true});
+      } else if (focusRequest.stockIdentity) {
+        const target=observationRefs.current.get(focusRequest.stockIdentity);target?.scrollIntoView({behavior:"auto",block:"center"});target?.focus({preventScroll:true});
+      } else sectionRef.current?.scrollIntoView({behavior:"smooth",block:"start"});
     }, 0);
     const timer = window.setTimeout(() => setHighlightedTicker(""), 5000);
     return () => window.clearTimeout(timer);
@@ -75,15 +95,8 @@ export function WheelPanel({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-base font-bold text-slate-950">株式保有・ホイール管理</h2>
-          <p className="mt-1 text-xs text-slate-600">現在保有の観測: {holdings.coverage === "unknown" || (!holdings.observed.length && !holdings.emptyConfirmed) ? "未照合" : `${holdings.observed.length}件（取得時点）`} / 取得確認待ち: {holdings.pending.length}件 / ホイール履歴: {cycles.length}件</p>
-      {isOpen ? <div className="mt-4 grid gap-3">
-        <section aria-label="現在保有の照合" className="rounded border border-slate-200 p-3"><h3 className="font-bold">現在保有の照合</h3>
-          {focusRequest?.stockIdentity && !holdings.observed.some(p => stockObservationIdentity(p) === focusRequest.stockIdentity) ? <p role="status">対象の現在保有を確認できません。接続と取得情報を再確認してください。</p> : null}
-          {holdings.coverage === "unknown" ? <p>現在保有は未照合です。Saxoへ接続し、現在建玉を取得して確認してください。</p> : holdings.observed.length === 0 ? <p>{holdings.emptyConfirmed ? "取得範囲内に現物株はありません。" : "現在保有を一意に確認できません。口座と銘柄を確認してください。"}</p> : <div className="mt-2 grid gap-2 sm:grid-cols-2">{holdings.observed.map(position => { const id = stockObservationIdentity(position)!; return <div key={id} className={`rounded p-3 text-sm ${focusRequest?.stockIdentity === id ? "bg-teal-50 ring-2 ring-teal-500" : "bg-slate-50"}`}><strong tabIndex={-1} ref={node => { if (node) observationRefs.current.set(id, node); else observationRefs.current.delete(id); }}>{position.symbol} / {position.accountAssignment}口座</strong><p>取得時点のSaxo観測・出自未確認</p><p>株数: {observedValue(position.quantity, "株")}</p><p>取得単価（Saxo取得記録・出自未確認）: {observedValue(position.averageOpenPrice, position.currency)}</p><p>現在価格: {observedValue(position.currentPrice, position.currency)}</p><p>評価損益: {observedValue(position.unrealizedPnl, position.unrealizedPnlCurrency)}</p><p>取得日時: {position.fetchedAt}</p><p>取得経緯は保留できます。移管や過去取引への紐づけは確定していません。</p></div>; })}</div>}
-        </section>
-        {holdings.pending.map(simulation => <PendingAcquisitionCard key={simulation.id} simulation={simulation} onReview={onReviewAcquisition} />)}
-      </div> : null}
-      {isOpen ? (
+          <p className="mt-1 text-xs text-slate-600">現在保有の観測: {holdings.coverage === "unknown" || (!holdings.observed.length && !holdings.emptyConfirmed) ? "未照合" : `${holdings.observed.length}件${holdings.coverage === "partial" ? "（部分取得）" : "（取得時点）"}`} / 取得確認待ち: {holdings.pending.length}件 / 現在管理台帳: {currentCycles.length}件 / ホイール履歴: {historicalCycleCount}件</p>
+          {isOpen ? (
             <p className="mt-1 text-sm leading-6 text-slate-600">
               P口座段階はN口座ホイールへの合流準備として表示し、P→N移管後またはN口座建玉開始後だけN口座ホイール管理として扱います。
             </p>
@@ -93,7 +106,7 @@ export function WheelPanel({
           {selectedTransferRecorded ? (
             <div className="rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm font-semibold text-emerald-800">
               P→N株式移管は記録済み
-              <span className="ml-2 text-xs font-bold text-emerald-700">次: C売り候補を確認</span>
+              <span className="ml-2 text-xs font-bold text-emerald-700">{selectedPendingAcquisition ? "取得記録は別途確認待ち" : "次: C売り候補を確認"}</span>
             </div>
           ) : onCreateTransferFromSelected ? (
             <button
@@ -120,6 +133,21 @@ export function WheelPanel({
           </button>
         </div>
       </div>
+      {isOpen ? <div className="mt-4 grid gap-3">
+        <section aria-label="現在保有の照合" className="rounded border border-slate-200 p-3"><h3 className="font-bold">現在保有の照合</h3>
+          {focusRequest?.stockIdentity && !holdings.observed.some(p=>stockObservationIdentity(p)===focusRequest.stockIdentity) ? <p role="status">対象の現在保有を確認できません。接続と取得情報を再確認してください。</p> : null}
+          {holdings.coverage === "unknown" ? <p className="mt-1 text-sm">現在保有は未照合です。Saxoへ接続し、現在建玉を取得して確認してください。</p> : holdings.observed.length === 0 ? <p className="mt-1 text-sm">{holdings.emptyConfirmed ? "取得範囲内に現物株はありません。" : "現在保有を一意に確認できません。口座と銘柄を確認してください。"}</p> : <div className="mt-2 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">{holdings.observed.map(p=>{const id=stockObservationIdentity(p)!, candidate=resolveCurrentStockWheel(p,observation?.positions ?? [],observation?.coverage ?? "unknown",Boolean(observation?.connected),cycles), registered=findRegisteredHolding(p,observation?.positions ?? [],observation?.coverage ?? "unknown",Boolean(observation?.connected),cycles);return <div key={id} className={`min-w-0 rounded p-3 text-sm ${focusRequest?.stockIdentity===id ? "bg-teal-50 ring-2 ring-teal-500" : "bg-slate-50"}`}><strong tabIndex={-1} ref={node=>{if(node)observationRefs.current.set(id,node);else observationRefs.current.delete(id)}}>{p.symbol} / {p.accountAssignment}口座</strong>{registered ? <><p className="font-semibold text-teal-800">ホイール管理に登録済み・追加の登録操作は不要です</p><p>現在保有と登録済みの管理台帳を照合しています。</p></> : <p>取得時点のSaxo観測・出自未確認</p>}<p>株数: {observedValue(p.quantity,"株")}</p><p>平均単価（Saxo現在建玉の観測）: {observedValue(p.averageOpenPrice,p.currency)}</p><p>現在価格: {observedValue(p.currentPrice,p.currency)}</p><p>評価損益: {observedValue(p.unrealizedPnl,p.unrealizedPnlCurrency)}</p><p>Saxo取得日時: {formatObservationTime(p.fetchedAt)}</p>{registered ? <details className="text-xs"><summary>過去の取得経緯（未照合）</summary><p>過去の取得経緯・費用は未照合です。移管や過去取引への紐づけは確定していません。</p></details> : <p>取得経緯の確認は保留できます。移管や過去取引への紐づけは確定していません。</p>}{registered ? <button type="button" className="mt-2 rounded bg-teal-700 px-3 py-2 font-bold text-white" onClick={()=>onOpenWheelCycle?.(registered.id)}>登録済みの管理を開く</button> : candidate.kind === "blocked" ? <p className="mt-2 text-amber-800">{candidate.reason}</p> : candidate.kind === "existing" ? <p className="mt-2 text-amber-800">登録記録と現在保有の対応を確認してください。</p> : <button type="button" className="mt-2 rounded bg-teal-700 px-3 py-2 font-bold text-white" onClick={()=>{setRegisterMessage("");setReviewStock({position:p,revision:observation?.revision ?? 0});}}>現在保有をホイール管理に登録</button>}</div>})}</div>}
+        </section>
+        {reviewStock ? <section aria-label="現在保有の管理登録確認" className="rounded border border-teal-300 bg-teal-50 p-3 text-sm">
+          <h3 className="font-bold">現在保有をホイール管理に登録</h3>
+          <p>{reviewStock.position.symbol} / N口座 / {reviewStock.position.quantity}株 / Saxo現在建玉の平均単価 {observedValue(reviewStock.position.averageOpenPrice,"USD")}</p>
+          <p>これは管理開始時の記録のみです。取引・移管・現金は変更しません。取得前の履歴・費用は未照合のままです。</p>
+          {registerMessage ? <p role="alert" className="text-red-700">{registerMessage}</p> : null}
+          <div className="mt-2 flex gap-2"><button type="button" className="rounded bg-teal-700 px-3 py-2 font-bold text-white" onClick={()=>{const result=onRegisterCurrentStock?.(reviewStock.position,reviewStock.revision);if(!result?.ok){setRegisterMessage(result?.reason ?? "登録できません。再確認してください。");return;}setReviewStock(null);setRegisterMessage(result.existing?"登録済みの管理を開きました。":"管理開始残高を登録しました。");}}>内容を確認して管理登録</button><button type="button" className="rounded border bg-white px-3 py-2" onClick={()=>{setReviewStock(null);setRegisterMessage("");}}>閉じる</button></div>
+        </section> : null}
+        {!reviewStock && registerMessage ? <p role="status">{registerMessage}</p> : null}
+        {holdings.pending.length ? <section aria-label="取得記録の確認待ち"><h3 className="mb-2 font-bold">取得記録の確認待ち</h3><div className="grid gap-2 sm:grid-cols-2">{holdings.pending.map(s=><PendingAcquisitionCard key={s.id} simulation={s} onReview={onReviewAcquisition}/>)}</div></section> : null}
+      </div> : null}
       {isOpen && !hasCycles ? (
         <p className="mt-3 text-sm leading-6 text-slate-600">
           ホイールサイクルは未登録です。必要な場合だけ「選択建玉からサイクル作成」を押して登録します。
@@ -129,7 +157,7 @@ export function WheelPanel({
         <div className="mt-4 grid gap-3">
           <h3 className="text-sm font-bold text-slate-900">ホイール台帳と過去のホイール成績（現在保有の観測とは別）</h3>
           {cycles.map((cycle) => (
-            <WheelCycleCard
+            <details key={cycle.id} open={cycle.currentShares > 0 ? true : undefined} className="min-w-0"><summary tabIndex={-1} ref={node=>{if(node)cycleRefs.current.set(cycle.id,node);else cycleRefs.current.delete(cycle.id)}} className="cursor-pointer font-semibold">{cycle.currentShares > 0 ? `${cycle.ticker} アプリ台帳上のサイクル` : `${cycle.ticker} 過去のホイール成績（このサイクルの累計）`}</summary><WheelCycleCard
               key={cycle.id}
               cycle={cycle}
               events={events.filter((event) => event.wheelCycleId === cycle.id)}
@@ -138,7 +166,7 @@ export function WheelPanel({
               stockEvaluation={stockEvaluationsByCycleId[cycle.id]}
               onCreateCoveredCallFromCycle={onCreateCoveredCallFromCycle}
               highlighted={Boolean(highlightedTicker) && cycle.ticker.toUpperCase() === highlightedTicker}
-            />
+            /></details>
           ))}
         </div>
       ) : null}
@@ -168,7 +196,7 @@ function WheelCycleCard({
   const displayShares = cycle.currentShares;
   const isNWheelActive = displayPhase.startsWith("n_");
   const hasCurrentShares = displayShares > 0;
-  const route = isNWheelActive ? nRoute : pRoute;
+  const route = isNWheelActive ? cycle.openingStockBalance ? [...nRoute.slice(2), ...(["n_cash", "n_short_put"].includes(displayPhase) ? [displayPhase] : [])] : nRoute : pRoute;
   const existingCoveredCall = simulations.find(
     (simulation) =>
       simulation.strategyType === "covered_call" &&
@@ -210,6 +238,7 @@ function WheelCycleCard({
         />
         <Metric label="次の候補" value={nextActionLabel(displayPhase)} />
       </div>
+      {cycle.openingStockBalance ? <p className="mt-2 text-xs text-slate-700">登録済み・管理開始日 {cycle.openedAt}。株数・平均単価はSaxo現在建玉の観測値で、税務取得費や過去の取得経緯を確定しません。上記累計は管理開始後の記録で、開始前の成績は未照合です。</p> : null}
       {effectiveStockEvaluation ? (
         <div className="mt-3">
           <StockHoldingEvaluationCard evaluation={effectiveStockEvaluation} compact />

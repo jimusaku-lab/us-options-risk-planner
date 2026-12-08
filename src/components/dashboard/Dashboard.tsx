@@ -15,6 +15,9 @@ import { getStatusLabel, getStrategyLabel } from "@/domain/strategyLabels";
 import { getPrimaryWorkflowTask, getWorkflowTasks } from "@/domain/workflowTasks";
 import { isPendingSaxoStockAcquisition } from "@/domain/saxoAssignmentState";
 import { PendingAcquisitionCard } from "@/components/wheel/PendingAcquisitionCard";
+import { projectHoldings, stockObservationIdentity, type HoldingsCoverage } from "@/domain/holdingsProjection";
+import type { SaxoApiPositionSnapshot } from "@/features/saxo/saxoAccountSync";
+import { findRegisteredHolding } from "@/components/wheel/registeredHoldingView";
 import { getClosedSyntheticLegHistoryItems, getOptionCloseCompletion, getOptionLegCloseProgress, type ClosedSyntheticLegHistoryItem } from "@/domain/optionCloseExecutions";
 import { formatJPY, formatPct, formatUSD } from "@/lib/format";
 import type { FxQuote } from "@/lib/marketData";
@@ -35,6 +38,10 @@ import { resolveCloseCommissionUSD } from "@/domain/closeCommissionStandard";
 import { needsOptionEntryConfirmation } from "@/domain/optionEntryExecutions";
 import { aggregateDashboardReferenceProfit } from "@/domain/dashboardReferenceProfitTotal";
 
+function formatObservationTime(value?: string): string {
+  if (!value || !/(?:Z|[+-]\d{2}:\d{2})$/i.test(value) || !Number.isFinite(Date.parse(value))) return "未確認";
+  return `${new Intl.DateTimeFormat("ja-JP", {timeZone:"Asia/Tokyo",year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",hourCycle:"h23"}).format(new Date(value))}（日本時間）`;
+}
 const statusClassName = {
   planned: "bg-sky-100 text-sky-800",
   entry_confirmation: "bg-amber-100 text-amber-800",
@@ -164,8 +171,8 @@ function ClosedLegHistoryRows({ items, onOpen }: { items: ClosedSyntheticLegHist
         <td className="numeric-input py-3 pr-3 text-right">{isN ? <>{periodReturnPct !== undefined ? <><span className="block text-[10px] font-bold text-slate-500">損益率（保有期間）</span><span className={`block text-base font-extrabold ${periodReturnPct >= 0 ? "text-emerald-700" : "text-red-700"}`}>{periodReturnPct >= 0 ? "+" : ""}{formatPct(periodReturnPct)}</span></> : <span>損益率 未計算</span>}<span className="block text-[10px] text-slate-500">{item.leg.side === "buy" ? "購入総額" : "選択資金基準"} {denominatorTotal === undefined ? "未確認" : formatUSD(denominatorTotal)}</span></> : denominatorTotal !== undefined ? <><span className="block text-[10px] text-slate-500">{item.leg.side === "buy" ? "購入総額" : "選択資金基準"}</span>{formatJPY(denominatorTotal)}</> : "未確認"}</td>
         <td className="numeric-input py-3 pr-3 text-right">{isN ? <><span className="block text-[10px] font-bold text-slate-500">年率換算（参考）</span><span className="block font-semibold text-slate-700">{annualReturnPct === undefined ? "未計算" : `${annualReturnPct >= 0 ? "+" : ""}${formatPct(annualReturnPct)}`}</span>{displayedHoldingDays !== undefined ? <span className="block text-[10px] text-slate-500">保有{displayedHoldingDays}日</span> : null}</> : primaryComplete && firstResult?.annualReturnPct !== undefined ? formatPct(firstResult.annualReturnPct) : "未計算"}</td>
         <td className="py-3 pr-3 text-right text-xs font-bold text-emerald-700">{primaryComplete && periodReturnPct !== undefined ? "警告なし" : firstResult?.annualReturnMissingReason ? `未確認: ${firstResult.annualReturnMissingReason}` : `${isN ? "USD" : "JPY"}実現損益 未確認`}</td>
-        <td className="py-3 pr-3 text-xs">親戦略は継続中（{item.leg.type === "call" ? "P売り" : "C買い"}{parentRemaining}枚残存）<span className="block text-slate-500">決済日 {item.closeDate}</span></td>
-        <td className="py-3 pr-3 text-right"><button type="button" className="rounded-md border border-teal-300 bg-white px-2 py-1 text-xs font-bold text-teal-800 hover:bg-teal-50" onClick={(event) => { event.stopPropagation(); action(); }}>決済実績を確認</button></td>
+        <td className="py-3 pr-3 text-xs lg:sticky lg:right-[60px] lg:z-10 lg:bg-slate-50">親戦略は継続中（{item.leg.type === "call" ? "P売り" : "C買い"}{parentRemaining}枚残存）<span className="block text-slate-500">決済日 {item.closeDate}</span></td>
+        <td className="py-3 pr-3 text-right lg:sticky lg:right-0 lg:z-10 lg:bg-slate-50"><button type="button" className="rounded-md border border-teal-300 bg-white px-2 py-1 text-xs font-bold text-teal-800 hover:bg-teal-50" onClick={(event) => { event.stopPropagation(); action(); }}>決済実績を確認</button></td>
       </tr>;
     })}</>;
 }
@@ -277,8 +284,16 @@ export function Dashboard({
   onBulkOptionPriceDialogClose,
   saxoOrders = [],
   onSaxoExitOrderAction,
+  holdingObservation,
+  onOpenStockObservation,
+  onOpenWheelCycle,
+  onOpenHoldingConnection,
 }: {
   simulations: TradeSimulation[];
+  holdingObservation?: { positions: SaxoApiPositionSnapshot[]; coverage: HoldingsCoverage; connected: boolean; phase: string };
+  onOpenStockObservation?: (identity: string) => void;
+  onOpenWheelCycle?: (cycleId: string) => void;
+  onOpenHoldingConnection?: () => void;
   stockTransfers?: StockTransferEvent[];
   wheelCycles?: WheelCycle[];
   selectedId: string;
@@ -391,6 +406,7 @@ export function Dashboard({
   const visibleSimulations = focusedSimulation ? (isPendingSaxoStockAcquisition(focusedSimulation) ? [] : [focusedSimulation]) : [...currentSimulations, ...(showHistory ? historySimulations : [])];
   const visiblePendingAcquisitions = focusedSimulation ? pendingAcquisitions.filter(s => s.id === focusedSimulation.id) : pendingAcquisitions;
   const hiddenByJournalFocusCount = focusedSimulation ? Math.max(0, simulations.length - 1) : 0;
+  const holdings = holdingObservation ? projectHoldings(simulations, holdingObservation.positions, holdingObservation.coverage, holdingObservation.connected) : undefined;
 
   return (
     <section id="position-dashboard" tabIndex={-1} className="rounded-lg border border-slate-200 bg-white p-4 shadow-sm focus:outline-none">
@@ -416,7 +432,8 @@ export function Dashboard({
             </>
           ) : (
             <>
-              <span className="font-semibold text-slate-900">現在管理中 {currentSimulations.length + pendingAcquisitions.length}件</span>
+              <span className="font-semibold text-slate-900">現在管理中 {currentSimulations.length}件</span>
+              {pendingAcquisitions.length ? <span>過去の株式取得記録の確認待ち {pendingAcquisitions.length}件</span> : null}
               <span className="text-slate-500">注文前・約定確認待ち・建玉中を優先表示</span>
             </>
           )}
@@ -470,7 +487,7 @@ export function Dashboard({
           このワークスペースにはまだ建玉がありません。上部の「新規建玉」から、Saxo画面を見ながら建玉を登録できます。
         </div>
       ) : null}
-      {visiblePendingAcquisitions.length ? <div className="mt-4 grid gap-2 sm:grid-cols-2" aria-label="株式取得の確認待ち">{visiblePendingAcquisitions.map(simulation => <PendingAcquisitionCard key={simulation.id} simulation={simulation} onReview={id => { const task = getWorkflowTasks(simulation)[0]; if (task) onWorkflowTaskAction?.(id, task); }} />)}</div> : null}
+      {visiblePendingAcquisitions.length ? <details className="mt-4"><summary className="cursor-pointer font-semibold">過去の株式取得記録の確認待ち {visiblePendingAcquisitions.length}件</summary><div className="mt-2 grid gap-2 sm:grid-cols-2" aria-label="過去の株式取得記録の確認待ち">{visiblePendingAcquisitions.map(simulation => <PendingAcquisitionCard key={simulation.id} simulation={simulation} onReview={id => { const task = getWorkflowTasks(simulation)[0]; if (task) onWorkflowTaskAction?.(id, task); }} />)}</div></details> : null}
       {simulations.length > 0 && currentSimulations.length + pendingAcquisitions.length === 0 ? (
         <div className="mt-4 rounded-md border border-slate-200 bg-slate-50 p-4 text-sm leading-6 text-slate-600">
           現在の注文前・約定確認待ち・建玉中の建玉はありません。過去の結果は「履歴を表示」から確認できます。
@@ -479,12 +496,12 @@ export function Dashboard({
       {showHistory && (historySimulations.some((simulation) => simulation.accountEnvironment === "PROD_N_USD_SETTLEMENT") || closedLegHistoryItems.some((item) => item.simulation.accountEnvironment === "PROD_N_USD_SETTLEMENT")) ? (
         <p className="mt-3 text-xs text-slate-500">N口座の実現損益は米ドル建て・手数料控除後・税引前です。円換算は取得済み為替がある場合だけ参考表示します。</p>
       ) : null}
-      {visibleSimulations.length > 0 ? <div className="mt-4 overflow-x-auto">
-        <table className="w-full min-w-[1220px] table-fixed text-sm">
+      {visibleSimulations.length > 0 ? <div className="mt-4 max-w-full overflow-x-auto focus-visible:outline focus-visible:outline-2" tabIndex={0} role="region" aria-label="建玉一覧（左右にスクロールできます）">
+        <p className="mb-1 text-xs text-slate-500">一覧は左右にスクロールできます。</p><table className="w-full min-w-[1365px] table-fixed text-sm">
           <colgroup>
-            <col className="w-[6%]" /><col className="w-[6%]" /><col className="w-[5%]" /><col className="w-[13%]" />
-            <col className="w-[15%]" /><col className="w-[8%]" /><col className="w-[10%]" /><col className="w-[11%]" />
-            <col className="w-[13%]" /><col className="w-[4%]" /><col className="w-[6%]" /><col className="w-[3%]" />
+            <col style={{width:80}} /><col style={{width:85}} /><col style={{width:120}} /><col style={{width:160}} />
+            <col style={{width:175}} /><col style={{width:105}} /><col style={{width:125}} /><col style={{width:125}} />
+            <col style={{width:130}} /><col style={{width:50}} /><col style={{width:150}} /><col style={{width:60}} />
           </colgroup>
           <thead>
             <tr className="border-b border-slate-200 text-left text-slate-500">
@@ -498,8 +515,8 @@ export function Dashboard({
               <th className="py-2 pr-2 text-right">分母 / 期間損益率</th>
               <th className="py-2 pr-2 text-right">損益 / 参考年率</th>
               <th className="py-2 pr-3 text-right">警告</th>
-              <th className="py-2 pr-2">次の操作</th>
-              <th className="py-2 pr-1 text-right">操作</th>
+              <th className="py-2 pr-2 lg:sticky lg:right-[60px] lg:z-20 lg:bg-white">次の操作</th>
+              <th className="py-2 pr-1 text-right lg:sticky lg:right-0 lg:z-20 lg:bg-white">操作</th>
             </tr>
           </thead>
           <tbody>
@@ -940,7 +957,7 @@ availableCashJPY:
                       <details className="mt-1 text-[10px] text-emerald-800"><summary className="cursor-pointer">カバー済み {coveredCallCoverage.coveredShares}/{coveredCallCoverage.requiredShares}株</summary><span className="block">N口座の株式カバー状況</span></details>
                     ) : null}
                   </td>
-                  <td className="py-3 pr-3">
+                  <td className={`py-3 pr-3 lg:sticky lg:right-[60px] lg:z-10 ${isFocusedPositionRow ? "lg:bg-emerald-100" : isHistoryRow ? "lg:bg-slate-50" : "lg:bg-white"}`}>
                     {partialCloseSummary ? <p className="mb-1 whitespace-nowrap text-[10px] font-semibold leading-4 text-slate-600" title={`一部決済済み: ${partialCloseSummary}`}>一部決済: {partialCloseSummary}</p> : null}
                     {simulationExitOrderReviews.length > 0 ? <details className="text-[10px]"><summary className="cursor-pointer">未約定注文 {simulationExitOrderReviews.length}件</summary><div className="mt-1">{simulationExitOrderReviews.map((review) => {
                       const prices = [review.takeProfitOrder?.price, review.upperExitOrder?.stopPrice ?? review.upperExitOrder?.price]
@@ -1021,7 +1038,7 @@ availableCashJPY:
                       </div>
                     )}
                   </td>
-                  <td className="py-2 pr-1 text-right">
+                  <td className={`py-2 pr-1 text-right lg:sticky lg:right-0 lg:z-10 ${isFocusedPositionRow ? "lg:bg-emerald-100" : isHistoryRow ? "lg:bg-slate-50" : "lg:bg-white"}`}>
                     <div className="flex flex-col items-end gap-1">
                     <button
                       aria-label={`${tickerLabel}を編集`}
@@ -1059,6 +1076,13 @@ availableCashJPY:
           </tbody>
         </table>
       </div> : null}
+      {workspace === "live" && !isPositionFocusMode && holdingObservation ? <details className="mt-3 rounded-md border border-teal-200 bg-teal-50 p-3 text-sm">
+        <summary className="cursor-pointer font-semibold text-slate-950">現在保有の照合・取得（必要な場合だけ開く）</summary>
+        <section aria-label="現在の保有確認" className="pt-2">
+        <h3 className="font-bold text-slate-950">現在の保有確認</h3>
+        {holdings?.observed.length ? <><p className="mt-1">Saxoの現在保有（取得時点）</p><div className="mt-2 flex flex-wrap gap-2">{holdings.observed.map(position => { const identity = stockObservationIdentity(position)!, registered=findRegisteredHolding(position,holdingObservation.positions,holdingObservation.coverage,holdingObservation.connected,wheelCycles); return <div key={identity} className="rounded border border-teal-200 bg-white p-2"><p>{position.symbol} / {position.accountAssignment}口座 / {typeof position.quantity === "number" && Number.isFinite(position.quantity) ? `${position.quantity.toLocaleString()}株` : "株数未確認"}</p><p className="text-xs text-slate-600">Saxo取得日時: {formatObservationTime(position.fetchedAt)}</p>{registered ? <><p className="font-semibold text-teal-800">ホイール管理に登録済み・追加の登録操作は不要です</p><p className="text-xs">Saxoの現在保有と登録済みの管理台帳を照合しています。</p><details className="text-xs"><summary>過去の取得経緯（未照合）</summary><p>過去の取得経緯・費用は未照合です。移管や過去取引との紐づけを確定しません。</p></details></> : <p className="text-xs text-slate-600">取得経緯は未照合です。</p>}<button type="button" className="mt-1 rounded bg-teal-700 px-3 py-2 font-bold text-white" onClick={() => registered ? onOpenWheelCycle?.(registered.id) : onOpenStockObservation?.(identity)}>{position.symbol}{registered ? "のホイール管理を開く" : "の現在保有を確認"}（{position.accountAssignment}口座）</button></div>; })}</div>{holdingObservation.coverage !== "complete" ? <p className="mt-1">一部の取得範囲は未確認です。</p> : null}</> : <><p className="mt-1">{holdingObservation.phase === "failed" ? "現在建玉を取得できませんでした。再確認してください。" : holdingObservation.phase === "disconnected" ? "Saxo未接続のため、現在保有は未照合です。接続後に現在建玉だけを取得できます。" : holdingObservation.phase === "fetching" ? "現在建玉を取得中です。" : holdingObservation.phase === "partial" ? "取得は一部のみです。現在保有全体は未照合です。" : holdingObservation.phase === "complete" ? "取得結果を確認してください。銘柄や口座が確認できない保有はここに確定表示しません。" : "現在保有はまだ取得していません。"}</p><button type="button" className="mt-2 rounded bg-slate-900 px-3 py-2 font-bold text-white" onClick={onOpenHoldingConnection}>{holdingObservation.phase === "disconnected" ? "Saxoの接続・診断を開く" : "現在建玉の取得画面を開く"}</button></>}
+        {pendingAcquisitions.length ? <p className="mt-2 text-xs text-slate-700">過去の株式取得記録の確認待ち {pendingAcquisitions.length}件。現在の保有とは別に確認できます。</p> : null}
+      </section></details> : null}
       {focusedSimulation && focusedSimulation.optionLegs.length > 0 && !endedStatuses.has(focusedSimulation.status) ? <PositionBasisCard simulation={focusedSimulation} fx={currentEstimateFxQuote} /> : null}
       {payoffPosition ? <AccountExpiryPayoffDialog key={payoffPosition.id} initial={payoffPosition} account={getAccountEnvironmentLabel(payoffPosition.accountEnvironment)} positions={simulations.filter((position) => position.status === "open" && position.accountEnvironment === payoffPosition.accountEnvironment && position.accountCode === payoffPosition.accountCode && position.accountCurrency === payoffPosition.accountCurrency)} onClose={() => setPayoffPositionId(undefined)} /> : null}
     </section>

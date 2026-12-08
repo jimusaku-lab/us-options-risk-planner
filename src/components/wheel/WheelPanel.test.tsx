@@ -14,7 +14,7 @@ it("distinguishes current observation and pending acquisition from past cycle re
   render(<WheelPanel cycles={[cycle]} simulations={[pending]} observation={{ positions: [position], coverage: "complete", connected: true }} />);
   fireEvent.click(screen.getByRole("button", { name: "開く" }));
   const observed = screen.getByRole("region", { name: "現在保有の照合" });
-  const awaiting = screen.getByRole("article", { name: "TEST 株式取得の確認待ち" });
+  const awaiting = screen.getByRole("article", { name: "TEST 過去の株式取得記録の確認待ち" });
   const heading = screen.getByRole("heading", { name: "ホイール台帳と過去のホイール成績（現在保有の観測とは別）" });
   expect(observed).toHaveTextContent("株数: 10 株");
   expect(awaiting).toHaveTextContent("現在保有や移管の確定を意味しません");

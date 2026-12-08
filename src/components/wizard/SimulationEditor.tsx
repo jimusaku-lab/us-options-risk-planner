@@ -37,6 +37,7 @@ import { findOrderCandidatesForLeg, findSaxoAssignmentStockAcquisitionItem, getS
 import { formatLocalDate } from "@/lib/date";
 import { formatJPY, formatPct, formatUSD } from "@/lib/format";
 import { fetchStooqQuote, fetchUsdJpyRate, normalizeTicker } from "@/lib/marketData";
+import { ownerAssignmentBlockReason, ownerConfirmedAssignment } from "@/domain/ownerAssignment";
 
 type SimulationEditorProps = {
   simulation: TradeSimulation;
@@ -46,6 +47,7 @@ type SimulationEditorProps = {
   externalQuoteModeLabel: string;
   onChange: (simulation: TradeSimulation) => void;
   onConfirmSaxoAcquisition?: (expected: TradeSimulation, next: TradeSimulation) => { ok: boolean; reason?: string };
+  onConfirmOwnerAcquisition?: (expected: TradeSimulation, next: TradeSimulation) => { ok: boolean; reason?: string };
   saxoHistoryCandidates?: SaxoHistoryDiscoveryItem[];
   saxoOrders?: SaxoApiOrderSnapshot[];
   onDiscardDraft?: (simulationId: string) => void;
@@ -71,7 +73,7 @@ function formatAcquisitionTimestamp(value: string): string {
   return `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}:${parts.second} JST`;
 }
 
-export function SimulationEditor({ simulation, workspace, standardNOptionCommissionUSD = DEFAULT_N_OPTION_STANDARD_COMMISSION_USD, canUseExternalQuotes, externalQuoteModeLabel, onChange, onConfirmSaxoAcquisition, saxoHistoryCandidates = [], saxoOrders = [], onDiscardDraft, onCloseDecisionAction, onCloseEditor, onOpenDashboard, onStockAcquisitionCompleteClose, onOpenPerformance, onReturnToSaxoHistory, onRecreateSaxoHistoryCandidate, stockTransfer, focusRequest }: SimulationEditorProps) {
+export function SimulationEditor({ simulation, workspace, standardNOptionCommissionUSD = DEFAULT_N_OPTION_STANDARD_COMMISSION_USD, canUseExternalQuotes, externalQuoteModeLabel, onChange, onConfirmSaxoAcquisition, onConfirmOwnerAcquisition, saxoHistoryCandidates = [], saxoOrders = [], onDiscardDraft, onCloseDecisionAction, onCloseEditor, onOpenDashboard, onStockAcquisitionCompleteClose, onOpenPerformance, onReturnToSaxoHistory, onRecreateSaxoHistoryCandidate, stockTransfer, focusRequest }: SimulationEditorProps) {
   const [saxoAcquisitionSaveError, setSaxoAcquisitionSaveError] = useState("");
   const [quoteStatus, setQuoteStatus] = useState<string>("");
   const [workflowNotice, setWorkflowNotice] = useState<{ message: string; actionLabel: string; anchorId: string } | null>(null);
@@ -192,6 +194,12 @@ export function SimulationEditor({ simulation, workspace, standardNOptionCommiss
       stockPosition: { ...simulation.stockPosition, shares: stockAcquisition.shares, averageCostUSD: stockAcquisition.priceUSD, denominatorPriceMode: simulation.stockPosition?.denominatorPriceMode ?? "current_price" },
       stockAcquisition: { ...stockAcquisition, confirmationStatus: "confirmed", historyRelationshipSource: "user_confirmed" },
     });
+    setSaxoAcquisitionSaveError(result?.ok ? "" : result?.reason ?? "保存できません。確認待ちのままです。");
+  };
+  const ownerConfirmation = workspace === "live" ? ownerConfirmedAssignment(simulation) : undefined;
+  const confirmOwnerAcquisition = () => {
+    if (!ownerConfirmation) return;
+    const result = onConfirmOwnerAcquisition?.(simulation, ownerConfirmation);
     setSaxoAcquisitionSaveError(result?.ok ? "" : result?.reason ?? "保存できません。確認待ちのままです。");
   };
   const updateStrategy = (strategyType: StrategyType) => {
@@ -2428,12 +2436,15 @@ export function SimulationEditor({ simulation, workspace, standardNOptionCommiss
                 Saxo履歴からの確認候補です。銘柄・口座・取得日・株数・単価を確認してください。履歴同士の関連は本人確認が必要です。現金残高と移管は変更しません。
                 {!directEvidenceMatches ? <p>直接の取得履歴を再確認できません。Saxo画面で履歴を再取得してください。保存値は変更しません。</p> : null}
                 <button type="button" disabled={!hasValidSaxoAcquisition} onClick={confirmSaxoAcquisition} className="mt-2 block rounded bg-teal-700 px-3 py-2 font-bold text-white disabled:opacity-50">内容を確認して権利行使・株式取得を正式保存</button>
+                <p className="mt-3">プット売りの権利行使で表示株数を取得済みと本人が確認した場合は、API履歴の再取得なしで確定できます。保存済みの値・出所を保持し、移管・現金は変更しません。</p>
+                <button type="button" disabled={!ownerConfirmation || !onConfirmOwnerAcquisition} onClick={confirmOwnerAcquisition} className="mt-2 block rounded bg-teal-700 px-3 py-2 font-bold text-white disabled:opacity-50">本人確認で取得済みにする</button>
+                {!ownerConfirmation ? <p>{workspace !== "live" ? "本人確認は実資金管理の記録でのみ実行できます。" : ownerAssignmentBlockReason(simulation)}</p> : null}
                 {saxoAcquisitionSaveError ? <p role="alert">{saxoAcquisitionSaveError}</p> : null}
               </div>
             ) : null}
             {stockAcquisitionComplete && !isPendingSaxoAcquisition ? (
               <div className="mt-3 rounded-md border border-emerald-200 bg-emerald-50 p-3 text-sm leading-6 text-emerald-950">
-                <div className="font-bold">現物株取得は反映済みです。</div>
+                <div className="font-bold">{stockAcquisition.historyRelationshipSource === "user_confirmed" ? "権利行使・株式取得は本人確認済みです。" : "現物株取得は反映済みです。"}</div>
                 <p className="mt-1">
                   {stockTransfer
                     ? `P→N株式移管は記録済みです。現在はN口座で${stockTransfer.shares}株を保有しています。内容が正しければ、入力欄を閉じてN口座ホイールを確認してください。`
